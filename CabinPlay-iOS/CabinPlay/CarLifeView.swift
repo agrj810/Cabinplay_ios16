@@ -11,8 +11,7 @@
 import SwiftUI
 
 struct CarLifeView: View {
-    /// 会话由根层（ContentView）持有：它的隐藏显示层要常驻窗口（出画
-    /// 判定靠首帧入队），才不会随 tab 切换被摘掉。
+    /// 会话由根层（ContentView）持有：切 tab 不会把会话与输出摘掉。
     @ObservedObject var session: CarLifeSession
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("cabinplay.carLifeAddress") private var carIP = ""

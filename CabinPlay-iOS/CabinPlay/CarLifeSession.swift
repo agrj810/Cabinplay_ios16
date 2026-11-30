@@ -10,9 +10,10 @@
 // 音频：CarLife 协议没有音频通道，声音必须留本机（蓝牙 A2DP 到车机）。
 // 所以这里启动时明确把「车机在放声音」的标记清掉，让本机解码出声。
 //
-// 保活：与 CarLink 两条腿同源——出画（首帧真正进显示层）后拉起静音
-// 音频保活，画中画（自绘小窗、与视频管线脱钩）做第二条腿；停止时两
-// 条一起收。旁路解码只剩出画判定一个用途（首帧进显示层）。
+// 保活：与 CarLink 两条腿同源——出画（车机请求画面、画面开始往车机
+// 流）后拉起静音音频保活，画中画（自绘小窗、与视频管线脱钩）做第二
+// 条腿；停止时两条一起收。CarLife 没有旁路解码：主路径原样直发车
+// 机，出画判定不靠解码首帧（2026-11-30 与画中画脱钩一并改定）。
 
 import Foundation
 import Combine
@@ -33,11 +34,6 @@ final class CarLifeSession: ObservableObject {
     @Published private(set) var carPlayOn = false
     /// 需要用户动手的提示（权限/端口/蓝牙）。
     @Published private(set) var hint: String?
-
-    /// 画面解码器：旁路解码，只为出画判定（首帧真正进显示层）服务，
-    /// 不改 CarLife 直发车机的主路径。画中画自 2026-11-30 起是自绘小
-    /// 窗、不再消费这一路画面；这一路还留着，纯粹是出画信号在用它。
-    let decoder = VideoDecoder()
 
     private let local = LocalCarPlaySession()
     private let output = CarLifeOutput()
@@ -195,7 +191,6 @@ final class CarLifeSession: ObservableObject {
         OutputCoordinator.startingCarLife = true
         OutputCoordinator.carLifeActive = true
         wire()
-        decoder.reset()
         local.start(width: size.w, height: size.h, fps: fps)
         output.start(targetAddress: address.isEmpty ? nil : address, width: size.w, height: size.h, fps: fps)
         OutputCoordinator.startingCarLife = false
@@ -247,7 +242,6 @@ final class CarLifeSession: ObservableObject {
         pip = nil
         monitor?.cancel()
         monitor = nil
-        decoder.reset()
         OutputCoordinator.startingCarLife = false
         OutputCoordinator.carLifeActive = false
         DispatchQueue.main.async { [weak self] in
@@ -273,19 +267,11 @@ final class CarLifeSession: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.carPlayOn = self?.local.isRunning ?? false }
             .store(in: &cancellables)
-        local.onPreviewConfig = { [weak self] record, codec in
-            guard let self, self.pipEnabled else { return }
-            self.decoder.configure(codec: codec == .h265 ? 2 : 1, config: record)
-        }
         local.onPreviewFrame = { [weak self] data, codec in
             guard let self else { return }
-            // 主路径：原样发给车机，这一条与画中画无关、永远在走。
+            // 主路径：原样发给车机。没有旁路解码（2026-11-30 去掉）：
+            // 画中画已脱钩，出画判定走车机请求画面（output.onStreaming）。
             self.output.append(data, codec: codec)
-            // 旁路：只有画中画开着才解码——这路解码现在只供出画判定
-            // （首帧进显示层）；关掉时连解码器都不启动，出画改以车机
-            // 请求画面为准（见 output.onStreaming 的守卫）。
-            guard self.pipEnabled else { return }
-            self.decoder.append(data, ptsNanos: UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000_000))
         }
         output.onLog = { [weak self] line in self?.append(line) }
         output.onState = { [weak self] line in
@@ -304,10 +290,15 @@ final class CarLifeSession: ObservableObject {
         }
         output.onStreaming = { [weak self] in
             guard let self else { return }
-            // 画中画开着时，「已出画」以首帧真正进显示层为准（与 CarLink
-            // 同口径）；只有关掉画中画、没有显示层可等时，才用车机请求画面。
-            guard !self.pipEnabled else { return }
+            // 出画口径（2026-11-30 定）：车机请求画面＝画面开始往车机
+            // 流，以此为准——通知本机会话出画（它据此开静音音频保活）、
+            // 同步页面状态、置本页出画、拉起画中画。以前画中画开着时
+            // 要等旁路解码的首帧进显示层才算，旁路已随画中画脱钩去掉；
+            // 现在画中画开与关，出画都走这一条，不再分叉。
+            self.local.previewDidDisplayFirstFrame()
+            DispatchQueue.main.async { self.keepAliveActive = self.local.keepAliveActive }
             self.markStreaming()
+            self.startPictureInPicture()
         }
         output.onTouches = { [weak self] points in
             guard let self else { return }
@@ -322,21 +313,6 @@ final class CarLifeSession: ObservableObject {
         }
         output.onKeyframeRequest = { [weak self] reason in
             self?.local.previewNeedsKeyFrame(reason: "CarLife：\(reason)")
-        }
-        decoder.onLog = { [weak self] line in self?.append(line) }
-        decoder.onKeyframeNeeded = { [weak self] reason in
-            self?.local.previewNeedsKeyFrame(reason: reason)
-        }
-        decoder.onFirstFrameEnqueued = { [weak self] in
-            guard let self else { return }
-            // 静音音频保活只有一条腿：本机 会话在首帧进显示层时自己
-            // 拉起（与 CarLink 完全同一条），这里只把状态同步给页面
-            // 的步骤卡。原来这里另起一份保活，两份静音播放器同时转，
-            // 纯多余（验收时查出，已删）。
-            self.local.previewDidDisplayFirstFrame()
-            DispatchQueue.main.async { self.keepAliveActive = self.local.keepAliveActive }
-            self.markStreaming()
-            self.startPictureInPicture()
         }
     }
 

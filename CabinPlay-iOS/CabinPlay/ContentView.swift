@@ -134,8 +134,7 @@ struct ContentView: View {
     /// 出画时才建、才拉起（与静音保活同一时机）。内容源已与显示层脱钩
     /// （视频通话式自绘小窗），早建晚建都不再受托管层时序影响。
     @State private var pictureInPicture: CarPlayPictureInPicture?
-    /// CarLife 的整套会话由根层持有：它的隐藏显示层要和 CarLink 一样
-    /// 常驻窗口，切 tab 才不会把画中画的源摘掉。
+    /// CarLife 的整套会话由根层持有：切 tab 不会把会话与输出摘掉。
     @StateObject private var carLifeSession = CarLifeSession()
     /// CarLink 的画中画保活开关（Carlink 页里改，和 CarLife 各管各的）。
     @AppStorage("cabinplay.pip.carLink") private var pipCarLink = true
@@ -213,17 +212,11 @@ struct ContentView: View {
         // 里：全尺寸、透明、不可点，层一直在窗口内正常入队渲染，只是不
         // 给人看。摘掉它帧路会断，勿删。
         .background {
-            ZStack {
-                VideoSurface(decoder: decoder)
-                    .opacity(0)
-                    .allowsHitTesting(false)
-                // CarLife 自己的显示层：同样是帧管线的承接（出画判定靠首
-                // 帧入队）；放在根层才能跟着窗口一直挂着（放在 tab 内容里
-                // 切页就会被摘掉）。
-                VideoSurface(decoder: carLifeSession.decoder)
-                    .opacity(0)
-                    .allowsHitTesting(false)
-            }
+            // 只剩 CarLink 这一路显示层：CarLife 自 2026-11-30 起没有
+            // 显示层（旁路解码去掉、出画走车机请求画面）。
+            VideoSurface(decoder: decoder)
+                .opacity(0)
+                .allowsHitTesting(false)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             // 内存告警：只让本机解码/画中画这条路让路，车机画面与会话不动。
