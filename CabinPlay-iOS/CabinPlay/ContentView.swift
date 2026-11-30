@@ -130,8 +130,9 @@ struct ContentView: View {
     /// 与会话结束时复位）。
     @State private var touchAnchorLogged = false
 
-    /// 画中画保活（与静音音频保活并存的第二条腿）：懒创建——控制器要在
-    /// 预览托管层接管完成后（首帧时）建，建早了内容源会指着占位层。
+    /// 画中画保活（与静音音频保活并存的第二条腿）：懒创建——拖到首帧
+    /// 出画时才建、才拉起（与静音保活同一时机）。内容源已与显示层脱钩
+    /// （视频通话式自绘小窗），早建晚建都不再受托管层时序影响。
     @State private var pictureInPicture: CarPlayPictureInPicture?
     /// CarLife 的整套会话由根层持有：它的隐藏显示层要和 CarLink 一样
     /// 常驻窗口，切 tab 才不会把画中画的源摘掉。
@@ -208,7 +209,7 @@ struct ContentView: View {
         .tint(.sunsetAccent)
         // 预览的离屏承接：界面上不再显示本机预览（只看车机屏），但显示层
         // 本身是帧管线的承重件——首帧入队靠它置「已出画」、出画后保活
-        // 靠它触发、画中画的内容源也是它。所以托管视图保留在根层背景
+        // 靠它触发。所以托管视图保留在根层背景
         // 里：全尺寸、透明、不可点，层一直在窗口内正常入队渲染，只是不
         // 给人看。摘掉它帧路会断，勿删。
         .background {
@@ -216,8 +217,9 @@ struct ContentView: View {
                 VideoSurface(decoder: decoder)
                     .opacity(0)
                     .allowsHitTesting(false)
-                // CarLife 自己的显示层：只为画中画这条保活腿存在；放在根层
-                // 才能跟着窗口一直挂着（放在 tab 内容里切页就会被摘掉）。
+                // CarLife 自己的显示层：同样是帧管线的承接（出画判定靠首
+                // 帧入队）；放在根层才能跟着窗口一直挂着（放在 tab 内容里
+                // 切页就会被摘掉）。
                 VideoSurface(decoder: carLifeSession.decoder)
                     .opacity(0)
                     .allowsHitTesting(false)
@@ -312,11 +314,10 @@ struct ContentView: View {
 
     // MARK: 画中画保活
 
-    /// 懒创建画中画控制器：内容源是解码器的托管显示层，必须等预览视图
-    /// 把层接管过去之后建（onAppear 时序不保证），所以拖到首帧才建。
+    /// 懒创建画中画控制器：拖到首帧出画时才建（拉起时机也在那一刻）。
     private func pipController() -> CarPlayPictureInPicture? {
         if let pictureInPicture { return pictureInPicture }
-        let pip = CarPlayPictureInPicture(surface: decoder)
+        let pip = CarPlayPictureInPicture()
         pip.onLog = { appendLog($0) }
         pictureInPicture = pip
         return pip

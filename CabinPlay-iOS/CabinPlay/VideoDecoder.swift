@@ -33,14 +33,15 @@ final class VideoDecoder {
     /// 上层据此置「已出画」——收到 AU 不算，送入显示层才算（原版口径）。
     var onFirstFrameEnqueued: (() -> Void)?
 
-    /// 画中画内容源：当前托管的显示层（与 CarWithin 原版 H264Surface 的
-    /// pictureInPictureLayer 同义）。预览视图已从界面移除、显示层在根层
-    /// 离屏承接，画中画就以这一层为源头。
+    /// 当前托管的显示层（与 CarWithin 原版 H264Surface 的
+    /// pictureInPictureLayer 同义）。2026-11-30 起画中画不再以这一层为
+    /// 内容源（改走视频通话式自绘小窗，与视频管线脱钩），此成员只作
+    /// 显示层本身的出口保留。
     var pictureInPictureLayer: AVSampleBufferDisplayLayer { layer }
 
-    /// 画中画就绪判断（照原版 H264Surface 的条件组）：有格式、非等关键
+    /// 显示层就绪判断（照原版 H264Surface 的条件组）：有格式、非等关键
     /// 帧、渲染器健康、层已挂进视图层级；17.4+ 再看 isReadyForDisplay，
-    /// 更早系统以已入队首帧为准。
+    /// 更早系统以已入队首帧为准。原为画中画启动门，现仅作诊断口径。
     var isReadyForPictureInPicture: Bool {
         guard format != nil, !awaitingKeyframe, !rendererNeedsRecovery,
               layer.superlayer != nil else { return false }

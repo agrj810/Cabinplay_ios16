@@ -26,7 +26,7 @@ struct SettingsView: View {
     @State private var cacheBytes: Int64 = 0
 
     private var versionText: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
     }
 
     var body: some View {

@@ -11,7 +11,8 @@
 // 所以这里启动时明确把「车机在放声音」的标记清掉，让本机解码出声。
 //
 // 保活：与 CarLink 两条腿同源——出画（首帧真正进显示层）后拉起静音
-// 音频保活，并把解码层的画面交给画中画做第二条腿；停止时两条一起收。
+// 音频保活，画中画（自绘小窗、与视频管线脱钩）做第二条腿；停止时两
+// 条一起收。旁路解码只剩出画判定一个用途（首帧进显示层）。
 
 import Foundation
 import Combine
@@ -33,7 +34,9 @@ final class CarLifeSession: ObservableObject {
     /// 需要用户动手的提示（权限/端口/蓝牙）。
     @Published private(set) var hint: String?
 
-    /// 画面解码器：只服务于画中画这条保活腿，不改 CarLife 直发车机的主路径。
+    /// 画面解码器：旁路解码，只为出画判定（首帧真正进显示层）服务，
+    /// 不改 CarLife 直发车机的主路径。画中画自 2026-11-30 起是自绘小
+    /// 窗、不再消费这一路画面；这一路还留着，纯粹是出画信号在用它。
     let decoder = VideoDecoder()
 
     private let local = LocalCarPlaySession()
@@ -278,7 +281,9 @@ final class CarLifeSession: ObservableObject {
             guard let self else { return }
             // 主路径：原样发给车机，这一条与画中画无关、永远在走。
             self.output.append(data, codec: codec)
-            // 旁路：只有画中画开着才解码；关掉时连解码器都不启动（省一路 1080p）。
+            // 旁路：只有画中画开着才解码——这路解码现在只供出画判定
+            // （首帧进显示层）；关掉时连解码器都不启动，出画改以车机
+            // 请求画面为准（见 output.onStreaming 的守卫）。
             guard self.pipEnabled else { return }
             self.decoder.append(data, ptsNanos: UInt64(ProcessInfo.processInfo.systemUptime * 1_000_000_000))
         }
@@ -352,7 +357,7 @@ final class CarLifeSession: ObservableObject {
             return
         }
         if pip == nil {
-            let controller = CarPlayPictureInPicture(surface: decoder)
+            let controller = CarPlayPictureInPicture()
             controller.onLog = { [weak self] line in self?.append(line) }
             pip = controller
         }
