@@ -38,6 +38,9 @@ final class CarLifeSession: ObservableObject {
     private let local = LocalCarPlaySession()
     private let output = CarLifeOutput()
     private var pip: CarPlayPictureInPicture?
+    /// 画中画的出发锚点（界面背景层托管的源视图），由根层注入，与
+    /// CarLink 共用同一个。
+    var pipAnchor: PiPSourceAnchor?
     /// 本页自己的画中画开关（cabinplay.pip.carLife，默认开），与 CarLink 各管各的。
     private var pipEnabled: Bool {
         UserDefaults.standard.object(forKey: "cabinplay.pip.carLife") as? Bool ?? true
@@ -333,7 +336,11 @@ final class CarLifeSession: ObservableObject {
             return
         }
         if pip == nil {
-            let controller = CarPlayPictureInPicture()
+            guard let pipAnchor else {
+                append("CarLife：画中画锚点还没就位，本轮不拉起（静音音频保活照常）")
+                return
+            }
+            let controller = CarPlayPictureInPicture(anchor: pipAnchor)
             controller.onLog = { [weak self] line in self?.append(line) }
             pip = controller
         }

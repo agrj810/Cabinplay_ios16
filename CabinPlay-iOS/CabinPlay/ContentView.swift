@@ -134,6 +134,8 @@ struct ContentView: View {
     /// 出画时才建、才拉起（与静音保活同一时机）。内容源已与显示层脱钩
     /// （视频通话式自绘小窗），早建晚建都不再受托管层时序影响。
     @State private var pictureInPicture: CarPlayPictureInPicture?
+    /// 画中画的出发锚点：源视图托管在下面背景层里，两条线共用这一个。
+    @StateObject private var pipAnchor = PiPSourceAnchor()
     /// CarLife 的整套会话由根层持有：切 tab 不会把会话与输出摘掉。
     @StateObject private var carLifeSession = CarLifeSession()
     /// CarLink 的画中画保活开关（Carlink 页里改，和 CarLife 各管各的）。
@@ -212,11 +214,17 @@ struct ContentView: View {
         // 里：全尺寸、透明、不可点，层一直在窗口内正常入队渲染，只是不
         // 给人看。摘掉它帧路会断，勿删。
         .background {
-            // 只剩 CarLink 这一路显示层：CarLife 自 2026-11-30 起没有
-            // 显示层（旁路解码去掉、出画走车机请求画面）。
-            VideoSurface(decoder: decoder)
-                .opacity(0)
-                .allowsHitTesting(false)
+            ZStack {
+                // 画中画的出发锚点：与显示层同款托管（背景层、铺满、透
+                // 明、不可点）。CarLife 自 2026-11-30 起没有显示层（旁
+                // 路解码去掉、出画走车机请求画面），锚点两条线共用。
+                PiPSourceAnchorView(anchor: pipAnchor)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                VideoSurface(decoder: decoder)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
             // 内存告警：只让本机解码/画中画这条路让路，车机画面与会话不动。
@@ -237,6 +245,7 @@ struct ContentView: View {
             }
         }
         .onAppear {
+            carLifeSession.pipAnchor = pipAnchor
             let kept = LogArchive.shared.beginSession()
             if kept {
                 appendLog("上一轮日志已留存到 Documents/Logs/previous.log（闪退排查用）")
@@ -310,7 +319,7 @@ struct ContentView: View {
     /// 懒创建画中画控制器：拖到首帧出画时才建（拉起时机也在那一刻）。
     private func pipController() -> CarPlayPictureInPicture? {
         if let pictureInPicture { return pictureInPicture }
-        let pip = CarPlayPictureInPicture()
+        let pip = CarPlayPictureInPicture(anchor: pipAnchor)
         pip.onLog = { appendLog($0) }
         pictureInPicture = pip
         return pip

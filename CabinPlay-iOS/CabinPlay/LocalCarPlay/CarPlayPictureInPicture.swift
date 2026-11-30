@@ -1,5 +1,6 @@
 import AVFoundation
 import AVKit
+import SwiftUI
 import UIKit
 
 // 画中画保活（第二条腿）：2026-11-30 起改走「全局高刷」GlobalRefresh-PiP
@@ -14,9 +15,14 @@ import UIKit
 //   克风采集＋通话音频模式，会把全机声音赶去听筒。GlobalRefresh 本
 //   身不采集、走普通播放；这里照此办理——不碰麦克风、不切通话模式，
 //   音频会话沿用既有的 .playback + .mixWithOthers。
-// - 源视图挂主窗口根视图最底层、铺满窗口：必须是界面里实尺寸的正常
-//   视图（LaunchShield 那个 8×8 小点是反例，窗口长不出来）；它被
-//   SwiftUI 界面盖住，用户看不见，只作画中画的出发锚点。
+// - 源视图由界面自己托管（ContentView 背景层里的 PiPSourceAnchorView，
+//   铺满、不可点）：必须是界面里实尺寸的正常视图（LaunchShield 那个
+//   8×8 小点是反例，窗口长不出来）。
+// - ⚠️ 0.1.2 构建 1 的黑屏教训：第一版图省事，从代码里把黑视图塞进
+//   窗口根视图最底层——开机时顺序侥幸没事，用户一点底部标签、界面
+//   层级一重建，黑视图跑到最上层，整个界面变黑，发行版被紧急撤下。
+//   结论：绝不从代码里往 SwiftUI 的托管层级里塞外来视图；锚点只能
+//   作为界面的一员被托管，位置由 SwiftUI 说了算。
 
 /// Coordinates system Picture in Picture keep-alive with a self-drawn
 /// video-call-style content view, decoupled from the video pipeline.
@@ -36,19 +42,22 @@ final class CarPlayPictureInPicture: NSObject {
     var onStopped: (() -> Void)?
     var onRestore: (() -> Void)?
 
-    /// 画中画的出发锚点：挂进主窗口根视图最底层、铺满，永不改尺寸。
-    private let sourceView: UIView = {
-        let view = UIView()
-        view.backgroundColor = .black
-        view.isUserInteractionEnabled = false
-        return view
-    }()
+    /// 画中画的出发锚点：由界面托管的源视图，只存弱引用递进来。
+    private let anchor: PiPSourceAnchor
     private let contentViewController = KeepAliveContentViewController()
-    private var sourceAttached = false
 
-    override init() {
+    init(anchor: PiPSourceAnchor) {
+        self.anchor = anchor
         super.init()
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+    }
+
+    /// 控制器懒建：等源视图真进了窗口才建。建早了（锚点还没被界面挂
+    /// 上）就等下一次 start/setAutomatic 再试，不硬造。
+    @discardableResult
+    private func ensureController() -> AVPictureInPictureController? {
+        if let controller { return controller }
+        guard AVPictureInPictureController.isPictureInPictureSupported(),
+              let sourceView = anchor.view, sourceView.window != nil else { return nil }
         let source = AVPictureInPictureController.ContentSource(
             activeVideoCallSourceView: sourceView,
             contentViewController: contentViewController)
@@ -59,33 +68,12 @@ final class CarPlayPictureInPicture: NSObject {
         possibleObservation = controller.observe(\.isPictureInPicturePossible, options: [.new]) { [weak self] _, _ in
             DispatchQueue.main.async { [weak self] in self?.pipMayBeReady() }
         }
-        // 窗口这时可能还没建好，挂载动作放到主队列尾，start 时还会再补。
-        DispatchQueue.main.async { [weak self] in self?.attachSourceViewIfNeeded() }
-    }
-
-    /// 把源视图挂到主窗口根视图最底层（被界面盖住、看不见）。只挂一次。
-    private func attachSourceViewIfNeeded() {
-        guard !sourceAttached, sourceView.window == nil else {
-            sourceAttached = sourceView.window != nil
-            return
-        }
-        let window = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }
-            ?? UIApplication.shared.connectedScenes
-                .compactMap { $0 as? UIWindowScene }
-                .flatMap { $0.windows }
-                .first
-        guard let rootView = window?.rootViewController?.view else { return }
-        sourceView.frame = rootView.bounds
-        sourceView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        rootView.insertSubview(sourceView, at: 0)
-        sourceAttached = true
+        return controller
     }
 
     func setAutomatic(_ enabled: Bool) {
         if enabled { acceptsStarts = true }
+        let controller = enabled ? ensureController() : self.controller
         guard let controller, controller.canStartPictureInPictureAutomaticallyFromInline != enabled else { return }
         if enabled { prepareAudioSession() }
         controller.canStartPictureInPictureAutomaticallyFromInline = enabled
@@ -115,14 +103,17 @@ final class CarPlayPictureInPicture: NSObject {
 
     @discardableResult
     func start() -> Bool {
-        guard controller != nil else {
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
             onLog?(CWL("当前设备不支持系统画中画"))
+            return false
+        }
+        guard ensureController() != nil else {
+            onLog?(CWL("画中画未就绪：界面锚点还没就位"))
             return false
         }
         guard !isActive, !isStarting, !waitingForReadiness else { return true }
         acceptsStarts = true
         prepareAudioSession()
-        attachSourceViewIfNeeded()
         waitingForReadiness = true
         setStartDeadline(after: 6, message: CWL("画中画未就绪：系统尚未允许启动"))
         pipMayBeReady()
@@ -184,6 +175,33 @@ final class CarPlayPictureInPicture: NSObject {
         if isActive { controller?.stopPictureInPicture() }
     }
 
+}
+
+/// 画中画源视图的托管盒：源视图由界面（ContentView 背景层）正经托管，
+/// 这里只存一个弱引用，把它递给画中画控制器。两条线（CarLink/CarLife）
+/// 共用同一个锚点。
+final class PiPSourceAnchor: ObservableObject {
+    weak var view: UIView?
+}
+
+/// 把画中画源视图放进 SwiftUI 界面层级（背景层、铺满、不可点）：它在
+/// 界面里有真实尺寸、一直挂在窗口内，这正是画中画出发锚点要的状态。
+/// 透明度由界面侧定（与离屏显示层同款 opacity 0）——锚点只作出发点，
+/// 不承担显示，绝不能因为它让界面染上颜色。
+struct PiPSourceAnchorView: UIViewRepresentable {
+    let anchor: PiPSourceAnchor
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.backgroundColor = .black
+        view.isUserInteractionEnabled = false
+        anchor.view = view
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        anchor.view = uiView
+    }
 }
 
 /// 画中画小窗里的自绘内容：黑底＋落日橙标题＋「保持中」，没有视频、
