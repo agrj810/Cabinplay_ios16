@@ -26,7 +26,7 @@ struct SettingsView: View {
     @State private var cacheBytes: Int64 = 0
 
     private var versionText: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.3"
     }
 
     var body: some View {
@@ -141,14 +141,6 @@ struct SettingsView: View {
                     Text("协议")
                     Spacer()
                     Text("CabinPlay · AGPL-3.0").foregroundStyle(.secondary)
-                }
-            }
-            Divider()
-            row {
-                HStack {
-                    Text("上游")
-                    Spacer()
-                    Text("基于 CarWithin 整合").foregroundStyle(.secondary)
                 }
             }
         }
