@@ -96,7 +96,12 @@ final class UpdateChecker: ObservableObject {
             let tagVersion = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
             // 构建号先读发行说明正文里的隐藏标记，老发行版退回读
             // app-update.json；都读不到就只比版本号。
-            let info = Self.parseBodyMarker(from: object) ?? await Self.fetchUpdateInfo(from: object)
+            let info: (version: String, build: Int)?
+            if let marker = Self.parseBodyMarker(from: object) {
+                info = marker
+            } else {
+                info = await Self.fetchUpdateInfo(from: object)
+            }
             let remote = info?.version ?? tagVersion
             let remoteBuild = info?.build
             if Self.isNewer(remoteVersion: remote, remoteBuild: remoteBuild,
