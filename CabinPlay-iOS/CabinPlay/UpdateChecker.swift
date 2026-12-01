@@ -10,9 +10,11 @@
 // 在「检查失败」，不影响其他功能。
 //
 // 构建号也要能检出（2026-11-28 车主定）：附件名只带版本号，构建号
-// 记在发行版的小文件 app-update.json 里（{"version":…,"build":…}，
-// 每次发版/同版替换时同步更新）。检查时先读它，版本＋构建号一起
-// 比；没有这个文件的旧发行版退回只比版本号。
+// 随发行版一起走。2026-12-01 车主改定：附件列表只显示 IPA 一个，
+// 不再多带小文件——构建号改藏在发行说明正文末尾的隐藏标记里
+// （<!-- cabinplay-update: 版本 构建 -->，页面上看不见）。检查时
+// 先读标记，版本＋构建号一起比；更老的发行版（带 app-update.json
+// 的）退回读那个文件；再没有就只比版本号。
 
 import Foundation
 
@@ -92,8 +94,9 @@ final class UpdateChecker: ObservableObject {
                   let page = object["html_url"] as? String,
                   let pageURL = URL(string: page) else { continue }
             let tagVersion = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-            // 构建号在 app-update.json 里；读不到就退回只比版本号。
-            let info = await Self.fetchUpdateInfo(from: object)
+            // 构建号先读发行说明正文里的隐藏标记，老发行版退回读
+            // app-update.json；都读不到就只比版本号。
+            let info = Self.parseBodyMarker(from: object) ?? await Self.fetchUpdateInfo(from: object)
             let remote = info?.version ?? tagVersion
             let remoteBuild = info?.build
             if Self.isNewer(remoteVersion: remote, remoteBuild: remoteBuild,
@@ -117,8 +120,24 @@ final class UpdateChecker: ObservableObject {
         build.map { "\(version)#\($0)" } ?? version
     }
 
-    /// 读发行版里的 app-update.json（记版本号＋构建号）。走同一套
-    /// 三级加速顺序；读不到返回 nil，检查退回只比版本号。
+    /// 读发行说明正文末尾的隐藏标记（记版本号＋构建号），形如
+    /// <!-- cabinplay-update: 0.1.3 1 -->。正文随发行版接口一次拿
+    /// 到，不用再发一次请求；没有标记返回 nil。
+    private static func parseBodyMarker(from object: [String: Any]) -> (version: String, build: Int)? {
+        guard let body = object["body"] as? String,
+              let start = body.range(of: "<!-- cabinplay-update:", options: .caseInsensitive) else { return nil }
+        let tail = body[start.upperBound...]
+        guard let end = tail.range(of: "-->") else { return nil }
+        let parts = tail[..<end.lowerBound]
+            .split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\n" || $0 == "\r" })
+            .map(String.init)
+        guard parts.count == 2, let build = Int(parts[1]) else { return nil }
+        return (parts[0], build)
+    }
+
+    /// 读发行版里的 app-update.json（老发行版记版本号＋构建号的
+    /// 办法）。走同一套三级加速顺序；读不到返回 nil，检查退回只
+    /// 比版本号。
     private static func fetchUpdateInfo(from object: [String: Any]) async -> (version: String, build: Int)? {
         guard let assets = object["assets"] as? [[String: Any]] else { return nil }
         var link: String?
@@ -234,8 +253,8 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// 版本＋构建号一起比：版本更高算新；版本一样时构建号更高也算
-    /// 新（同版替换靠这个才检得出）。构建号未知（旧发行版没有
-    /// app-update.json）时退回只比版本号。
+    /// 新（同版替换靠这个才检得出）。构建号未知（发行版没带标记、
+    /// 也没有 app-update.json）时退回只比版本号。
     static func isNewer(remoteVersion: String, remoteBuild: Int?,
                         localVersion: String, localBuild: Int) -> Bool {
         if isNewer(remoteVersion, than: localVersion) { return true }
