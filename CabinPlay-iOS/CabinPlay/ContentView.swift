@@ -136,6 +136,13 @@ struct ContentView: View {
     @State private var pictureInPicture: CarPlayPictureInPicture?
     /// 画中画的出发锚点：源视图托管在下面背景层里，两条线共用这一个。
     @StateObject private var pipAnchor = PiPSourceAnchor()
+    /// 软件更新检查（全 App 共用一个）：打开/回前台时查，查到新版弹
+    /// 窗提醒去更新；设置页共用它显示状态与下载入口。
+    @StateObject private var updateChecker = UpdateChecker()
+    /// 更新弹窗：本轮要弹的版本标记（版本#构建），与「稍后再说」记下
+    /// 的标记相同就不重复弹；出了更新的版本再弹。
+    @State private var showUpdateAlert = false
+    @AppStorage("cabinplay.updateAlertDismissed") private var dismissedUpdateStamp = ""
     /// CarLife 的整套会话由根层持有：切 tab 不会把会话与输出摘掉。
     @StateObject private var carLifeSession = CarLifeSession()
     /// CarLink 的画中画保活开关（Carlink 页里改，和 CarLife 各管各的）。
@@ -202,7 +209,7 @@ struct ContentView: View {
             .tag(1)
 
             NavigationStack {
-                SettingsView()
+                SettingsView(updateChecker: updateChecker)
             }
             .tabItem { Label("设置", systemImage: "gearshape") }
             .tag(2)
@@ -240,12 +247,34 @@ struct ContentView: View {
                 if localSession.isRunning { pipController()?.awaitAutomaticStart() }
             case .active:
                 pipController()?.returnedToForeground()
+                Task { await updateChecker.check() }
             default:
                 break
             }
         }
+        // 查到新版就弹窗提醒（2026-12-01 车主令）：同一个版本点过
+        // 「稍后再说」就不再弹，出了更新的版本再弹。
+        .onChange(of: updateChecker.status) { _, status in
+            if case .available(let version, let build, _, _) = status,
+               Self.updateStamp(version: version, build: build) != dismissedUpdateStamp {
+                showUpdateAlert = true
+            }
+        }
+        .alert("有新版本", isPresented: $showUpdateAlert) {
+            Button("去更新") { tab = 2 }
+            Button("稍后再说", role: .cancel) {
+                if case .available(let version, let build, _, _) = updateChecker.status {
+                    dismissedUpdateStamp = Self.updateStamp(version: version, build: build)
+                }
+            }
+        } message: {
+            if case .available(let version, let build, _, _) = updateChecker.status {
+                Text("CabinPlay \(version)\(build.map { "（构建 \($0)）" } ?? "") 已发布，你现在用的是 \(updateChecker.currentVersion)。点「去更新」跳到设置页下载新版，下载完照常用签名工具安装。")
+            }
+        }
         .onAppear {
             carLifeSession.pipAnchor = pipAnchor
+            Task { await updateChecker.check() }
             let kept = LogArchive.shared.beginSession()
             if kept {
                 appendLog("上一轮日志已留存到 Documents/Logs/previous.log（闪退排查用）")
@@ -305,6 +334,12 @@ struct ContentView: View {
         } else {
             startLocalSession()
         }
+    }
+
+    /// 更新弹窗用的版本标记：版本#构建（构建未知时只记版本），与
+    /// UpdateChecker 里「已下载」记录同格式。
+    private static func updateStamp(version: String, build: Int?) -> String {
+        build.map { "\(version)#\($0)" } ?? version
     }
 
     private func stopLocalSession(reason: String = "流程停止本机 CarPlay 会话") {

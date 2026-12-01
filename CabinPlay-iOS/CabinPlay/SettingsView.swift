@@ -19,7 +19,9 @@ import SwiftUI
 import UIKit
 
 struct SettingsView: View {
-    @StateObject private var updateChecker = UpdateChecker()
+    /// 更新检查由根层（ContentView）持有：打开 App 时就查、查到新版
+    /// 全局弹窗提醒；设置页这里共用同一个检查器显示状态与下载入口。
+    @ObservedObject var updateChecker: UpdateChecker
     /// 本轮是用户刚点下载下完的 → 自动弹一次分享菜单（以前下好的不弹）。
     @State private var downloadTapped = false
     @State private var sharePresented = false
