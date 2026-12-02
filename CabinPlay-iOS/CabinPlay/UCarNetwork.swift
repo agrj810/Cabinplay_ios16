@@ -58,12 +58,17 @@ final class UCarNetworkJoiner {
     /// apply 报错走手动路（用户拒绝/程序化失败）时不重申请。
     private var lastApplyAt: Date?
     private var applyFailed = false
+    private var warnedApplyPending = false
     private var reapplyCount = 0
     /// 入网前 en0 上的全部 IPv4（基线）。新地址 = 不在基线里的私有地址。
     private var baselineAddresses: Set<String> = []
     /// apply 回了 alreadyAssociated：系统认定已连在目标网络上，轮询时可
     /// 直接采信当前地址（SSID 读不到时这是唯一的「已入网」证据）。
     private var applyClaimedAssociated = false
+    /// apply 明确回了「已加入」（无 error）：这是系统级回执，比地址变化
+    /// 更权威——拿到它之后，入网前就存在的同段地址也可以采信（12-02
+    /// 日志里就是缺了这个前提，导致没加入也判成功）。
+    private var applyAccepted = false
     private var didJoin = false
     private var completion: ((Result?) -> Void)?
     private var finished = false
@@ -136,8 +141,10 @@ final class UCarNetworkJoiner {
         warnedSlow = false
         didJoin = false
         applyClaimedAssociated = false
+        applyAccepted = false
         lastApplyAt = nil
         applyFailed = false
+        warnedApplyPending = false
         reapplyCount = 0
         self.completion = completion
 
@@ -149,6 +156,16 @@ final class UCarNetworkJoiner {
         baselineAddresses = Set(baseline)
         let ssidNow = Self.currentSSID()
         onLog?("UCar 入网：开始组网步——目标网络「\(ssid ?? "?")」；入网前基线地址 [\(baseline.joined(separator: "、"))]，当前 Wi-Fi「\(ssidNow ?? "取不到")」。判据：出现基线外的新私有地址、或已连在目标网络上，即算入网（不再死认 192.168.49 网段）")
+
+        // 两条诊断（12-02 真机日志补）：这两件事一起发生，就会让判据四在
+        // 几毫秒内误判成功，把「根本没连车机热点」当成已入网。
+        if ssidNow == nil {
+            onLog?("UCar 入网：读不到当前 Wi-Fi 名（没给定位授权时必然读不到）——SSID 判据本轮全部失效，只剩地址判据可用。去系统设置→CabinPlay→位置→「使用期间」打开，入网判断会准很多")
+        }
+        if let carIP = pendingBleCarIP,
+           let stale = baseline.first(where: { Self.sameSlash24($0, carIP) }) {
+            onLog?("UCar 入网：注意——入网前本机就已在 \(stale)，与车机地址 \(carIP) 同 /24。这是入网前就有的地址（多半是上一轮残留的车机热点，或另一台安卓手机的热点，安卓热点默认就是 192.168.43.x），不作入网证据；必须等地址变化、或 SSID 与「\(ssid ?? "?")」一致才算真连上")
+        }
 
         // 快速通道一：系统显示已经连在目标网络上（第二轮 BLE 时手机还
         // 连着 DIRECT- 组），对应 CarWith 的 checkIsCarWifi 捷径。
@@ -207,6 +224,7 @@ final class UCarNetworkJoiner {
                     self.onStatus?("入网中：请去系统设置手动连「\(ssid)」")
                 }
             } else {
+                self.applyAccepted = true
                 self.onLog?("UCar 入网：系统已接受加入「\(ssid)」，等本机地址变化确认入网（实况每 1.5 秒一行）")
             }
             if restartPolling {
@@ -238,7 +256,13 @@ final class UCarNetworkJoiner {
         onLog?("UCar 入网实况：en0 地址 [\(addresses.joined(separator: "、"))]，当前 Wi-Fi「\(ssidNow ?? "取不到")」，基线 [\(baselineAddresses.sorted().joined(separator: "、"))]，基线外新地址 \(newAddresses.isEmpty ? "无" : "[\(newAddresses.joined(separator: "、"))]")")
 
         // 成功判据一：出现基线外的新私有地址（离开原网络、拿到新 DHCP）。
+        // 补一条诊断：手机掉到「别的 Wi-Fi」时这条同样会命中（12-02 日志
+        // 里就跳到了 10.61.177.39），地址与车机不同段时明确写出来，
+        // CarLink 后面连不通就不用再猜。
         if let local = newAddresses.first {
+            if let carIP = pendingBleCarIP, !Self.sameSlash24(local, carIP) {
+                onLog?("UCar 入网：新地址 \(local) 与车机地址 \(carIP) 不在同一 /24——很可能是连到了别的 Wi-Fi 而不是车机热点，仍然往下走，但 CarLink 大概率连不通")
+            }
             joined(localIP: local, via: "出现基线外新地址（已离开入网前的网络）")
             return
         }
@@ -254,11 +278,31 @@ final class UCarNetworkJoiner {
             joined(localIP: local, via: "系统称已关联目标网络（alreadyAssociated）")
             return
         }
-        // 成功判据四：ServerInfo 直接给了车机地址、且本机已与它同 /24。
-        if let bleCarIP = pendingBleCarIP,
+        // 成功判据四：系统这次 apply 明确回了「已加入」，且本机已与
+        // ServerInfo 给的车机地址同 /24。
+        // 12-02 10:30 实证教训：旧写法完全不看 apply 结果，只要「基线里
+        // 本来就有同段地址」就命中——入网开始后 7 毫秒就宣布「入网成功」，
+        // 而手机压根没重新加入车机热点（192.168.43.242 是上一轮残留，热
+        // 点已被车机关掉），随后 CarLink 连 192.168.43.42 必然 8 秒超时，
+        // 重试时地址又跳成 10.61.177.39 直接中止，车机那头等不到连接就
+        // 关热点，形成「热点一直断开」的循环。192.168.43.x 还是安卓热点
+        // 默认网段，跟「碰巧连在别人热点上」撞车概率极高，所以必须有系统
+        // 的加入回执才认；系统回 alreadyAssociated 的走上面判据三。
+        if applyAccepted,
+           let bleCarIP = pendingBleCarIP,
            let local = addresses.first(where: { Self.sameSlash24($0, bleCarIP) }) {
-            joined(localIP: local, via: "本机地址已与 ServerInfo 给的车机地址 \(bleCarIP) 同 /24")
+            joined(localIP: local, via: "系统已接受加入，且本机与车机地址 \(bleCarIP) 同 /24")
             return
+        }
+
+        // apply 发出后 8 秒既没回执也没报错：系统那个「加入」确认框多半
+        // 还挂着没人点（12-02 日志里全程没有 apply 回调，就是这么回事），
+        // 明确喊一声，别让用户以为程序卡在入网了。
+        if !applyFailed, !applyAccepted, !applyClaimedAssociated, !warnedApplyPending,
+           let lastApplyAt, Date().timeIntervalSince(lastApplyAt) >= 8 {
+            warnedApplyPending = true
+            onLog?("UCar 入网：加入申请发出 8 秒还没回执——系统那个「加入」确认框大概率还挂着（或被别的界面挡住）。保持本 App 在前台，看到「加入」就点；实在找不到弹窗，就去系统设置→Wi-Fi 手动连「\(pendingSSID ?? "?")」，连上后这边会自动往下走")
+            onStatus?("入网中：请点系统弹窗的「加入」，或去设置手动连")
         }
 
         // 入网重申请：系统接受加入后约 15 秒仍没拿到新地址（判据一
