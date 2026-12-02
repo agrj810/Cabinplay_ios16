@@ -163,6 +163,13 @@ final class LocalCarPlayBridge {
     /// 非 AAC 包被桥放过的计数：以前是无声 return，若某轮主流建的
     /// 不是 AAC 流，日志里必须能看见这道门拦了多少、拦的是什么。
     private var audioPacketsNonAAC = 0
+    /// 导航播报让位窗口（主机单调时钟纳秒）：101 的包一到就往后推 0.6 秒。
+    /// 车机侧只有一路 AAC 解码器，音乐与播报各自带独立的编码器状态，两路
+    /// 帧交错塞进同一个 PID 会把解码器搅成杂音，所以播报在场期间音乐整段
+    /// 不入队。iOS 本来就在播报时 duck 音乐，让位听不出来。
+    private var announcementUntil: UInt64 = 0
+    /// 播报期间被让位的音乐包数（只计数，不打日志刷屏）。
+    private var audioPacketsYielded = 0
 
     /// 接收端 tap 到的主流 AAC 帧。hostMicros 是 CarPlayAudio 的
     /// browserTimestamp（主机开机单调时钟微秒），喂核心前必须换算到
@@ -190,23 +197,38 @@ final class LocalCarPlayBridge {
                 return
             }
             if self.clockStart == nil { self.clockStart = DispatchTime.now() }
+            // 播报仲裁：101 与 102 在车机侧共用同一条音频声道（都登记成
+            // 102，格式键完全一致，核心不会为此重建解码器）。101 到场就开
+            // 一个 0.6 秒的让位窗口，窗口内的 102 包直接丢。
+            let now = DispatchTime.now().uptimeNanoseconds
+            var carStream = stream
+            if stream == 101 {
+                carStream = 102
+                if self.announcementUntil <= now {
+                    self.onLog?("音频桥：导航播报/提示音接管车机音频声道（AAC-LC \(format.sampleRate) Hz / \(format.channels) 声道），音乐在播报期间让位")
+                }
+                self.announcementUntil = now + 600_000_000
+            } else if stream == 102, now < self.announcementUntil {
+                self.audioPacketsYielded += 1
+                return
+            }
             let epochMicros = (self.clockStart?.uptimeNanoseconds ?? 0) / 1000
             let ptsMicros = max(0, Int64(hostMicros) - Int64(epochMicros))
-            let key = "\(stream)/\(format.sampleRate)/\(format.channels)"
+            let key = "\(carStream)/\(format.sampleRate)/\(format.channels)"
             if self.audioFormatKey != key {
                 self.audioFormatKey = key
                 // 解码 cookie 与 CarPlayAudio 解码器用的是同一组值；核心
                 // 已放开采样率/声道门槛，cookie 只作记录用。
                 let cookie = Data(format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90])
                 let ok = CarLinkCore.shared.pushAudioFormat(
-                    stream: UInt32(stream), sampleRate: UInt32(format.sampleRate),
+                    stream: UInt32(carStream), sampleRate: UInt32(format.sampleRate),
                     channels: UInt32(format.channels), config: cookie)
                 onLog?("音频桥：主流声音格式已登记给车机核心（AAC-LC \(format.sampleRate) Hz / \(format.channels) 声道）；核心按这个采样率现算 ADTS 头")
                 if !ok {
                     onLog?("音频桥：音频格式登记被拒（CarLink 没在跑？），后续声音包继续试")
                 }
             }
-            var pushCode = CarLinkCore.shared.pushAudioPacket(stream: UInt32(stream), data: samples, ptsMicros: ptsMicros)
+            var pushCode = CarLinkCore.shared.pushAudioPacket(stream: UInt32(carStream), data: samples, ptsMicros: ptsMicros)
             if pushCode == 1 {
                 // 流与核心登记对不上：输入会话重置时核心会把格式
                 // 登记整表清掉，而桥只在格式键变化时才登记一次，
@@ -215,11 +237,11 @@ final class LocalCarPlayBridge {
                 // 后续包就又对得上了。
                 let cookie = Data(format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90])
                 let reRegistered = CarLinkCore.shared.pushAudioFormat(
-                    stream: UInt32(stream), sampleRate: UInt32(format.sampleRate),
+                    stream: UInt32(carStream), sampleRate: UInt32(format.sampleRate),
                     channels: UInt32(format.channels), config: cookie)
-                onLog?("音频桥：核心那边的格式登记被清掉了，已重新登记（流 \(stream)，AAC-LC \(format.sampleRate) Hz / \(format.channels) 声道），声音续上")
+                onLog?("音频桥：核心那边的格式登记被清掉了，已重新登记（流 \(carStream)，AAC-LC \(format.sampleRate) Hz / \(format.channels) 声道），声音续上")
                 if reRegistered {
-                    pushCode = CarLinkCore.shared.pushAudioPacket(stream: UInt32(stream), data: samples, ptsMicros: ptsMicros)
+                    pushCode = CarLinkCore.shared.pushAudioPacket(stream: UInt32(carStream), data: samples, ptsMicros: ptsMicros)
                 }
             }
             if pushCode == 0 {
