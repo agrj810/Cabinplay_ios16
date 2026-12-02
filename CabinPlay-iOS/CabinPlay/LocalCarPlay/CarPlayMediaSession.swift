@@ -64,9 +64,11 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
                     output.streamType = type.intValue
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    // 音频桥只 tap 主流（102）的 AAC：裸帧多喂一份给车机
-                    // 核心，本机扬声器播放保持原样。语音/通话流不走这条。
-                    if type.intValue == 102, format.isAAC {
+                    // 音频桥 tap：主流 102（音乐）和 101（导航播报/提示音）
+                    // 的裸 AAC 帧都要多喂一份给车机核心。101 只在它确实以
+                    // AAC 建成流时才挂（12-02 实测：101 以 Opus 48k 建流时
+                    // 本机解码全部 -50，桥这边也就一个包都收不到）。
+                    if (type.intValue == 102 || type.intValue == 101), format.isAAC {
                         let streamType = type.intValue
                         output.onEncodedAudio = { [weak self] samples, stamp in
                             self?.onEncodedAudio?(streamType, samples, stamp, format)
