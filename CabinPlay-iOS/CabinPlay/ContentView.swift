@@ -982,7 +982,9 @@ struct ContentView: View {
         }
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled ? "开" : "关"
         let ip = ReceiverConfiguration.wifiIPv4Address() ?? "无"
-        return "\(scope) 启动：版本 \(version)(\(build))，iOS \(UIDevice.current.systemVersion)，机型 \(UIDevice.current.model)，热状态 \(thermal)，低电量模式 \(lowPower)，本机 IP \(ip)"
+        // 构建标记单独一列：同 bundle id 的多个 ipa 版本号完全一样，只有靠它
+        // 才能看出手机上跑的到底是哪一版（12-02 连栽三次就在这儿）。
+        return "\(scope) 启动：版本 \(version)(\(build))｜\(BuildInfo.banner)，iOS \(UIDevice.current.systemVersion)，机型 \(UIDevice.current.model)，热状态 \(thermal)，低电量模式 \(lowPower)，本机 IP \(ip)"
     }
 
     /// 日志级别标签：只为方便过滤，不改变任何行为。

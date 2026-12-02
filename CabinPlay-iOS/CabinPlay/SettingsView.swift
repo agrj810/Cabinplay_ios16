@@ -106,6 +106,17 @@ struct SettingsView: View {
             Divider()
             row {
                 HStack {
+                    Text("构建")
+                    Spacer()
+                    Text(BuildInfo.banner)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                }
+            }
+            Divider()
+            row {
+                HStack {
                     Text("软件更新")
                     Spacer()
                     switch updateChecker.status {
