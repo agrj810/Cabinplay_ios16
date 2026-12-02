@@ -213,7 +213,7 @@ struct CarLifeView: View {
             wifiPassword = LocalCarPlaySession.pairedPassword(for: remembered, scope: .carLife) ?? ""
             wifiOpenNetwork = LocalCarPlaySession.isOpenNetwork(remembered, scope: .carLife)
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { phase in
             // 画中画保活的联动：切后台时推一把让它自动吊起，
             // 回前台收尾（与 CarLink 主页同款，CarLife 原来缺这环）。
             switch phase {

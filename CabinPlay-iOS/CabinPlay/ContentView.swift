@@ -239,7 +239,7 @@ struct ContentView: View {
             pictureInPicture?.stop()
             decoder.reset()
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase) { phase in
             switch phase {
             case .inactive:
                 // 离场兜底：出画时已主动拉起过画中画，这里再给系统一次
@@ -254,7 +254,7 @@ struct ContentView: View {
         }
         // 查到新版就弹窗提醒（2026-12-01 车主令）：同一个版本点过
         // 「稍后再说」就不再弹，出了更新的版本再弹。
-        .onChange(of: updateChecker.status) { _, status in
+        .onChange(of: updateChecker.status) { status in
             if case .available(let version, let build, _, _) = status,
                Self.updateStamp(version: version, build: build) != dismissedUpdateStamp {
                 showUpdateAlert = true

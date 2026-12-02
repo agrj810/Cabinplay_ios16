@@ -49,7 +49,7 @@ struct SettingsView: View {
                 ActivityShareSheet(items: [file])
             }
         }
-        .onChange(of: updateChecker.downloadState) { _, state in
+        .onChange(of: updateChecker.downloadState) { state in
             refreshCacheSize()
             if state == .downloaded && downloadTapped {
                 downloadTapped = false

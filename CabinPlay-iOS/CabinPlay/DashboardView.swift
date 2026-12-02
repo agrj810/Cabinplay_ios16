@@ -317,7 +317,7 @@ struct DashboardView: View {
                         Text(mode.title).tag(mode)
                     }
                 }
-                .onChange(of: audioMode) { _, value in
+                .onChange(of: audioMode) { value in
                     AudioOutputPolicy.mode = value
                     routeText = AudioOutputPolicy.routeSummary
                 }
@@ -359,7 +359,7 @@ struct DashboardView: View {
                     .focused($blePinFocused)
                     .submitLabel(.done)
                     .onSubmit { blePinFocused = false }
-                    .onChange(of: blePinField) { _, newValue in
+                    .onChange(of: blePinField) { newValue in
                         if newValue.count >= 6 { blePinFocused = false }
                     }
                     .font(.title3.monospaced())

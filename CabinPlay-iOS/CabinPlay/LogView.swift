@@ -90,11 +90,17 @@ struct LogView: View {
     var body: some View {
         Group {
             if lines.isEmpty {
-                ContentUnavailableView {
-                    Label("还没有日志", systemImage: "doc.text.magnifyingglass")
-                } description: {
+                VStack(spacing: 10) {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                    Text("还没有日志")
+                        .font(.headline)
                     Text("启动接收端后，这里会记下每一步")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List(lines.suffix(200), id: \.self) { line in
                     HStack(alignment: .top, spacing: 8) {
