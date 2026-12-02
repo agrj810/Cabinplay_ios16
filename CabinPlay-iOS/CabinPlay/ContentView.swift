@@ -16,6 +16,7 @@ import Foundation
 import Combine
 import AVFoundation
 import UIKit
+import CoreLocation
 
 @main
 struct CabinPlayApp: App {
@@ -302,6 +303,21 @@ struct ContentView: View {
             }
             joiner.onLog = { appendLog($0) }
             joiner.onStatus = { carLinkDetail = $0 }
+
+            // 定位授权：iOS 规定读「当前 Wi-Fi 叫什么」必须先有定位权限，
+            // 而入网判据里「SSID 与目标网络一致」那一条全靠它。原来只有
+            // 「本机 CarPlay 启动时读不到 Wi-Fi 名」才请求，走别的路径
+            // （比如用蓝牙带回的凭据直接启动）就永远不问——于是：
+            //   1）SSID 一直读不到，入网只能靠地址猜；
+            //   2）系统设置→隐私→定位服务里根本不列这个 App（iOS 只列
+            //      「曾经请求过」的 App），TrollStore 装的包用户连入口都
+            //      找不到，想手动开也没法开（12-02 实机反馈）。
+            // 所以启动后延迟一下主动问一次：界面先渲染出来，弹窗随后到，
+            // 不打断首屏。requestAuthorization 内部只在 notDetermined 时
+            // 弹，点过之后不会再打扰。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                WiFiNameAccess.shared.requestAuthorization { _ in }
+            }
         }
     }
 
