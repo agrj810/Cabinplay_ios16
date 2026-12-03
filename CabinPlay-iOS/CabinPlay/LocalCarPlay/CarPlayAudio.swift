@@ -65,6 +65,18 @@ final class CarPlayAudio {
     private let output: AVAudioFormat
     private let decoder: NativeAudioDecoder
     private var microphone: NativeMicrophone?
+    /// 导航播报（101）在无线 CarPlay 上只能拿到 Opus（或 PCM）：本机解成
+    /// PCM 之后再编回 AAC-LC，走音频桥和音乐同一条路送车机。原因见 12-03
+    /// 12:02 日志：CarPlay 会话里 iPhone 会发 disableBluetooth，A2DP 不在线、
+    /// 路由落本机 Speaker，本机播放的声音永远到不了车机喇叭；而车机音频桥
+    /// 只收 AAC-LC。
+    private var bridgeEncoder: NativeAACEncoder?
+    private var bridgePCM: [Float] = []
+    private var bridgePCMStamp: UInt64 = 0
+    private var bridgeFormat: ReceiverAudioFormat?
+    private var bridgeEncodeFailures = 0
+    /// 这一路 101 的包真的喂进车机核心了：此后本机不再重复播放它在扬声器上。
+    private var navigationBridged = false
     private var queuedFrames = 0
     private var active = true
     private var playing = false
@@ -100,9 +112,11 @@ final class CarPlayAudio {
     /// Session 建实例时回填；主流 102 停时据此打累计包数日志。
     var streamType: Int?
     var onBrowserAudio: ((AVAudioPCMBuffer, UInt64) -> Void)?
-    /// 编码音频 tap（仅主流 AAC）：在解码前截一份裸 AAC 访问单元与主机
-    /// 微秒时间戳，供音频桥多喂一份给车机；原解码→扬声器路径不动。
-    var onEncodedAudio: ((Data, UInt64) -> Void)?
+    /// 编码音频/桥接音频 tap：交给车机的裸 AAC 访问单元、主机微秒时间戳，
+    /// 以及这个单元该按什么格式登记给车机核心。导航播报是 Opus/PCM 在本机
+    /// 解成 PCM 再编回 AAC-LC 的，格式与上游 SETUP 报的不一样，所以格式
+    /// 必须随包带出去，不能沿用实例自己的 format。
+    var onEncodedAudio: ((Data, UInt64, ReceiverAudioFormat) -> Void)?
     init(secret: SymmetricKey, peerAddress: String, connectionID: UInt64, format: ReceiverAudioFormat, microphonePort: UInt16? = nil) throws {
         self.queue = Self.renderQueue; self.connectionID = connectionID; self.format = format
         decoder = try NativeAudioDecoder(format: format)
@@ -131,18 +145,22 @@ final class CarPlayAudio {
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             // 音频桥 tap：解码前把裸 AAC 访问单元多喂一份出去（送车机），
-            // 时间戳与浏览器音频共用 browserTimestamp 锚点。扬声器路径
-            // 在下面照常走，一行不动。
-            if let onEncodedAudio {
-                onEncodedAudio(packet.samples, browserTimestamp(packet.timestamp, arrival: arrival))
+            // 时间戳与浏览器音频共用 browserTimestamp 锚点。101 这一路若
+            // 拿到的是 Opus/PCM，就在解码之后编回 AAC-LC 再送桥。
+            let stamp = browserTimestamp(packet.timestamp, arrival: arrival)
+            if let onEncodedAudio, format.isAAC {
+                onEncodedAudio(packet.samples, stamp, format)
             }
             guard let buffer = try decoder.decode(packet.samples) else { return }
+            if let onEncodedAudio, !format.isAAC, streamType == 101 {
+                forwardNavigation(buffer, stamp: stamp)
+            }
             // 车机自己在放这条声音：解码保持编解码器状态，但不起本机引擎。
-            // 只让 102（媒体流）让位；101（语音/提示）车机那边没有通道，
-            // 必须留在本机播。
-            if Self.carPlaysAudio, streamType == 102, onBrowserAudio == nil { return }
+            // 102（媒体流）一律让位；101（语音/提示）只有在包真的喂进了车机
+            // 核心之后才让位——桥断掉时它还能在本机出声。
+            if Self.carPlaysAudio, (streamType == 102 || (streamType == 101 && navigationBridged)), onBrowserAudio == nil { return }
             if let onBrowserAudio {
-                onBrowserAudio(buffer, browserTimestamp(packet.timestamp, arrival: arrival))
+                onBrowserAudio(buffer, stamp)
                 return
             }
             let frames = Int(buffer.frameLength)
@@ -260,6 +278,51 @@ final class CarPlayAudio {
         return arrival
     }
 
+    /// 导航播报（101）只有 Opus/PCM 时的桥接：解出的 PCM 攒够 1024 帧编成
+    /// 一帧 AAC-LC（48k、立体声，与音乐用同一个格式键，车机核心不必重建
+    /// 解码器），带原时间戳喂给音频桥。101/102 的让位仲裁在桥里做。
+    private func forwardNavigation(_ buffer: AVAudioPCMBuffer, stamp: UInt64) {
+        guard let onEncodedAudio, let samples = buffer.floatChannelData?[0] else { return }
+        if bridgePCM.isEmpty { bridgePCMStamp = stamp }
+        let frames = Int(buffer.frameLength)
+        bridgePCM.reserveCapacity(bridgePCM.count + frames)
+        for index in 0..<frames { bridgePCM.append(samples[index]) }
+        let rate = format.sampleRate == 48_000 ? 48_000 : format.sampleRate
+        if bridgeEncoder == nil {
+            bridgeEncoder = try? NativeAACEncoder(rate: rate, channels: 2)
+            if bridgeEncoder == nil, bridgeEncodeFailures < 3 {
+                bridgeEncodeFailures += 1
+                onLog?(CWL("导航播报：AAC 编码器建不起来，仍旧本机播放"))
+            }
+        }
+        guard let encoder = bridgeEncoder else { return }
+        let bridged = bridgeFormat ?? ReceiverAudioFormat(bridgedAAC: encoder.sampleRate, channels: 2)
+        bridgeFormat = bridged
+        while bridgePCM.count >= encoder.framesPerPacket {
+            let chunk = Array(bridgePCM.prefix(encoder.framesPerPacket))
+            bridgePCM.removeFirst(encoder.framesPerPacket)
+            do {
+                if let aac = try encoder.encode(chunk) {
+                    if !navigationBridged {
+                        navigationBridged = true
+                        onLog?(CWL("导航播报：已编成 AAC-LC 送音频桥（{1} Hz），本机不再重复播放", [String(encoder.sampleRate)]))
+                    }
+                    onEncodedAudio(aac, bridgePCMStamp, bridged)
+                }
+            } catch {
+                bridgeEncodeFailures += 1
+                if bridgeEncodeFailures <= 3 {
+                    onLog?(CWL("导航播报：AAC 编码失败 {1}", [String(describing: error.localizedDescription)]))
+                }
+                if bridgeEncodeFailures > 60 {
+                    bridgeEncoder = nil; bridgePCM.removeAll(); return
+                }
+            }
+            bridgePCMStamp += UInt64(encoder.framesPerPacket) * 1_000_000 / UInt64(encoder.sampleRate)
+        }
+        if bridgePCM.count > encoder.framesPerPacket * 8 { bridgePCM.removeAll() }
+    }
+
     private func updateFeedback() {
         guard let firstTimestamp, let player, let render = player.lastRenderTime,
               let position = player.playerTime(forNodeTime: render) else { return }
@@ -305,6 +368,7 @@ final class CarPlayAudio {
         if duplexRegistered { duplexRegistered = false; Self.endTelephony() }
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
+        bridgePCM.removeAll(); bridgeEncoder = nil; bridgeFormat = nil; navigationBridged = false
         if playing {
             playing = false; Self.playingStreams -= 1
             #if os(iOS)
@@ -494,36 +558,71 @@ final class NativeAudioDecoder {
     private let format: ReceiverAudioFormat
     private var converter: AVAudioConverter?
     private var compressed: AVAudioFormat?
+    private var opusFramesPerPacket: UInt32?
+    private var opusFallbackDone = false
     init(format: ReceiverAudioFormat) throws {
         self.format = format
         output = AVAudioFormat(standardFormatWithSampleRate: Double(format.sampleRate), channels: AVAudioChannelCount(format.channels))!
         if format.isAAC || format.isOpus {
-            var description = AudioStreamBasicDescription(mSampleRate: Double(format.sampleRate), mFormatID: format.isOpus ? kAudioFormatOpus : kAudioFormatMPEG4AAC,
-                mFormatFlags: format.isOpus ? 0 : 2, mBytesPerPacket: 0, mFramesPerPacket: format.isOpus ? UInt32(format.sampleRate / 50) : 1024, mBytesPerFrame: 0,
-                mChannelsPerFrame: UInt32(format.channels), mBitsPerChannel: 0, mReserved: 0)
-            guard let input = AVAudioFormat(streamDescription: &description), let codec = AVAudioConverter(from: input, to: output) else {
-                throw ProtocolError.malformed(CWL("{1} 解码器不可用", [String(describing: format.name)]))
-            }
-            if format.isAAC { codec.magicCookie = Data(format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90]) }
-            codec.primeMethod = .none
-            compressed = input; converter = codec
+            try configure(framesPerPacket: format.isOpus ? UInt32(format.sampleRate / 50) : 1024)
         }
+    }
+    /// 重建转换器。Opus 的 mFramesPerPacket 必须等于一个包里真解码出的帧数：
+    /// iPhone 导航流按 TOC 报 10 ms（48k → 480 帧）时，与按 20 ms 写死的 960
+    /// 对不上，AVAudioConverter 一律回 OSStatus -50（paramErr）。
+    private func configure(framesPerPacket: UInt32) throws {
+        var description = AudioStreamBasicDescription(mSampleRate: Double(format.sampleRate), mFormatID: format.isOpus ? kAudioFormatOpus : kAudioFormatMPEG4AAC,
+            mFormatFlags: format.isOpus ? 0 : 2, mBytesPerPacket: 0, mFramesPerPacket: framesPerPacket, mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(format.channels), mBitsPerChannel: 0, mReserved: 0)
+        guard let input = AVAudioFormat(streamDescription: &description), let codec = AVAudioConverter(from: input, to: output) else {
+            throw ProtocolError.malformed(CWL("{1} 解码器不可用", [String(describing: format.name)]))
+        }
+        if format.isAAC { codec.magicCookie = Data(format.sampleRate == 44100 ? [0x12, 0x10] : [0x11, 0x90]) }
+        codec.primeMethod = .none
+        compressed = input; converter = codec
+        opusFramesPerPacket = format.isOpus ? framesPerPacket : nil
+    }
+    /// Opus TOC 第一字节：config(5 bit) 给单帧时长，末尾 2 bit 是一个包里
+    /// 打了几帧（0/1/2 固定，3 表示帧数写在下一字节的低 6 位）。
+    static func opusPacketFrames(_ payload: Data, rate: Int) -> UInt32? {
+        guard let toc = payload.first else { return nil }
+        let config = Int(toc >> 3)
+        let code = Int(toc & 0x03)
+        let milliseconds: Double
+        switch config {
+        case 0...11: milliseconds = [10.0, 20.0, 40.0, 60.0][config % 4]
+        case 12...15: milliseconds = config % 2 == 0 ? 10 : 20
+        default: milliseconds = [2.5, 5.0, 10.0, 20.0][config % 4]
+        }
+        var count = 1
+        if code == 1 || code == 2 { count = 2 }
+        else if code == 3 {
+            guard payload.count >= 2 else { return nil }
+            count = Int(payload[payload.startIndex + 1] & 0x3f)
+        }
+        let frames = Int((Double(rate) * milliseconds / 1000).rounded()) * max(1, count)
+        return frames > 0 ? UInt32(frames) : nil
     }
     func decode(_ payload: Data) throws -> AVAudioPCMBuffer? {
         guard !payload.isEmpty, payload.count <= 65507 else { throw ProtocolError.malformed(CWL("音频载荷大小")) }
-        if let converter, let compressed {
-            let input = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1, maximumPacketSize: payload.count)
-            input.packetCount = 1; input.byteLength = UInt32(payload.count)
-            payload.withUnsafeBytes { input.data.copyMemory(from: $0.baseAddress!, byteCount: payload.count) }
-            input.packetDescriptions?.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: format.isOpus ? 0 : 1024, mDataByteSize: UInt32(payload.count))
-            guard let pcm = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: format.isOpus ? AVAudioFrameCount(format.sampleRate * 120 / 1000) : 1024) else { throw ProtocolError.malformed(CWL("AAC 输出缓冲区")) }
-            var supplied = false, error: NSError?
-            let status = converter.convert(to: pcm, error: &error) { _, state in
-                if supplied { state.pointee = .noDataNow; return nil }
-                supplied = true; state.pointee = .haveData; return input
+        if format.isOpus, let observed = NativeAudioDecoder.opusPacketFrames(payload, rate: format.sampleRate),
+           observed != opusFramesPerPacket {
+            // 帧长变了（10 ms ↔ 20 ms）：按真实帧长重建，否则一直 -50。
+            try configure(framesPerPacket: observed)
+        }
+        if format.isAAC || format.isOpus {
+            do { return try decodeCompressed(payload) }
+            catch {
+                // Opus 兜底：万一 TOC 算出来的帧长仍与 AudioConverter 期望的不一致
+                // （-50 paramErr），按常见帧长把转换器逐个重建试一次；试完为止。
+                guard format.isOpus, !opusFallbackDone else { throw error }
+                opusFallbackDone = true
+                for candidate in [UInt32(480), 960, 1920, 240, 120] where candidate != opusFramesPerPacket {
+                    do { try configure(framesPerPacket: candidate) } catch { continue }
+                    if let pcm = try? decodeCompressed(payload) { return pcm }
+                }
+                throw error
             }
-            if status == .error { throw error ?? NSError(domain: "TDSAudio", code: 1) }
-            return pcm.frameLength > 0 ? pcm : nil
         }
         let frameBytes = format.channels * 2
         guard payload.count % frameBytes == 0 else { throw ProtocolError.malformed(CWL("PCM 帧大小")) }
@@ -544,6 +643,22 @@ final class NativeAudioDecoder {
             }
         }
         return buffer
+    }
+    /// 一包压缩音频（AAC 裸访问单元或 Opus 包）→ Float32 PCM。
+    private func decodeCompressed(_ payload: Data) throws -> AVAudioPCMBuffer? {
+        guard let converter, let compressed else { return nil }
+        let input = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1, maximumPacketSize: payload.count)
+        input.packetCount = 1; input.byteLength = UInt32(payload.count)
+        payload.withUnsafeBytes { input.data.copyMemory(from: $0.baseAddress!, byteCount: payload.count) }
+        input.packetDescriptions?.pointee = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: format.isOpus ? 0 : 1024, mDataByteSize: UInt32(payload.count))
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: format.isOpus ? AVAudioFrameCount(format.sampleRate / 5) : 1024) else { throw ProtocolError.malformed(CWL("AAC 输出缓冲区")) }
+        var supplied = false, error: NSError?
+        let status = converter.convert(to: pcm, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return input
+        }
+        if status == .error { throw error ?? NSError(domain: "TDSAudio", code: 1) }
+        return pcm.frameLength > 0 ? pcm : nil
     }
 }
 
@@ -694,6 +809,58 @@ final class NativeOpusEncoder {
             supplied = true; state.pointee = .haveData; return input
         }
         if status == .error { throw error ?? NSError(domain: "TDSOpus", code: 1) }
+        guard packet.packetCount > 0, packet.byteLength > 0 else { return nil }
+        return Data(bytes: packet.data, count: Int(packet.byteLength))
+    }
+}
+
+/// PCM Float32 单声道 → 裸 AAC-LC 访问单元（不带 ADTS 头，车机核心按采样率
+/// 现算）。导航播报在无线 CarPlay 上只拿得到 Opus/PCM，而车机音频桥只吃
+/// AAC-LC，所以要在本机编回来。
+final class NativeAACEncoder {
+    let framesPerPacket: Int
+    let sampleRate: Int
+    private let converter: AVAudioConverter
+    private let pcm: AVAudioFormat
+    private let compressed: AVAudioFormat
+    init(rate: Int, channels: Int = 2) throws {
+        let frames = 1024
+        framesPerPacket = frames
+        sampleRate = rate
+        let channelCount = AVAudioChannelCount(max(1, channels))
+        pcm = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: channelCount)!
+        var description = AudioStreamBasicDescription(mSampleRate: Double(rate), mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: UInt32(frames), mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(channelCount), mBitsPerChannel: 0, mReserved: 0)
+        guard let format = AVAudioFormat(streamDescription: &description),
+              let codec = AVAudioConverter(from: pcm, to: format) else {
+            throw ProtocolError.malformed(CWL("AAC 编码器不可用"))
+        }
+        compressed = format; converter = codec
+        converter.primeMethod = .none
+        converter.bitRate = 64000
+    }
+    /// 输入单声道样本，按立体声编（与音乐同一个格式键，车机核心不必为播报
+    /// 重建解码器）。
+    func encode(_ mono: [Float]) throws -> Data? {
+        guard mono.count == framesPerPacket,
+              let input = AVAudioPCMBuffer(pcmFormat: pcm, frameCapacity: AVAudioFrameCount(framesPerPacket)) else {
+            throw ProtocolError.malformed(CWL("AAC 编码输入帧大小"))
+        }
+        input.frameLength = AVAudioFrameCount(framesPerPacket)
+        let channelCount = Int(pcm.channelCount)
+        if let planes = input.floatChannelData {
+            for channel in 0..<channelCount {
+                for index in 0..<framesPerPacket { planes[channel][index] = mono[index] }
+            }
+        }
+        let packet = AVAudioCompressedBuffer(format: compressed, packetCapacity: 1, maximumPacketSize: 8192)
+        var supplied = false, error: NSError?
+        let status = converter.convert(to: packet, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return input
+        }
+        if status == .error { throw error ?? NSError(domain: "TDSAAC", code: 1) }
         guard packet.packetCount > 0, packet.byteLength > 0 else { return nil }
         return Data(bytes: packet.data, count: Int(packet.byteLength))
     }

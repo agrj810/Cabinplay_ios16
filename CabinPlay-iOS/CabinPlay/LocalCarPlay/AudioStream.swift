@@ -22,6 +22,11 @@ public struct ReceiverAudioFormat {
     public let isAAC: Bool
     public let isOpus: Bool
     public var name: String { isAAC ? "AAC-LC" : isOpus ? "Opus" : "PCM" }
+    /// 桥接用：导航播报从 Opus/PCM 在本机解成 PCM、再编回 AAC-LC 之后，
+    /// 按这个描述登记给车机核心（车机只有 AAC-LC 解码器一路）。
+    public init(bridgedAAC sampleRate: Int, channels: Int) {
+        self.sampleRate = sampleRate; self.channels = channels; isAAC = true; isOpus = false
+    }
     public init(bits: UInt64) throws {
         if bits == 0x400000 || bits == 0x800000 {
             sampleRate = bits == 0x400000 ? 44100 : 48000; channels = 2; isAAC = true; isOpus = false

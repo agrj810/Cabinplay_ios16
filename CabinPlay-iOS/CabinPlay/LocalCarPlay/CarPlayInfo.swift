@@ -88,17 +88,16 @@ enum CarPlayInfo {
                 (100, "speechRecognition", 0x20000040, 0x20000040),
                 // 101（导航播报/提示音）：12-02 两轮真机实测，把它只声明
                 // 成 AAC-LC（0x800000）行不通——iPhone 干脆不再请求任何
-                // 音频流（连 102 音乐流都消失，SETUP streams 只剩视频 110），
-                // 音乐+播报全退化到手机本地播放（蓝牙 A2DP/扬声器）。12-03
-                // 回退 0x40008800（Opus+PCM）后音乐流 102 恢复，但 iPhone
-                // 从 Opus+PCM 里总是挑 Opus 48k，本机 AVAudioConverter 解
-                // Opus 48k 一律回 OSStatus -50，导航播报仍是哑的。改成纯
-                // PCM（0x8800）：PCM 是 101 的合法低延迟格式（101 的
-                // compatibility 本就声明 0x8800），本机解 PCM 走 Int16→Float
-                // 直通、不经过 AVAudioConverter，播报由本机播放经蓝牙 A2DP
-                // 送车机喇叭。AAC 那条路（0x800000）已证明会让 iPhone 放弃
-                // 整个音频协商，绝不回退；Opus 那条路卡在 48k 解码 -50。
-                (101, "default", 0x8800, 0),
+                // 音频流（连 102 音乐流都消失，SETUP streams 只剩视频 110）。
+                // 12-03 10:00 把 101 default 改成纯 PCM（0x8800）同样死路：
+                // 12-03 12:02 日志里 SETUP streams 又只剩 110，音乐也一起
+                // 回到手机——无线 CarPlay 要求每个语音/提示类别都带压缩
+                // 编解码器，PCM-only 不是无线兜底（DiPlay 的实测结论同此）。
+                // 所以回到 0x40008800（Opus+PCM）：iPhone 会挑 Opus 48k 单
+                // 声道，本机改用按 TOC 帧长自适应的解码器解出 PCM，再编成
+                // AAC-LC 走音频桥送车机（车机只有 AAC 解码器，A2DP 又被
+                // disableBluetooth 掐掉，本机扬声器那条路到不了车机喇叭）。
+                (101, "default", 0x40008800, 0),
                 (102, "media", 0x800000, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]

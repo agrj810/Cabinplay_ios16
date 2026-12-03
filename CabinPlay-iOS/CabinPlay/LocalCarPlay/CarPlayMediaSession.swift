@@ -64,14 +64,13 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
                     output.streamType = type.intValue
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    // 音频桥 tap：主流 102（音乐）和 101（导航播报/提示音）
-                    // 的裸 AAC 帧都要多喂一份给车机核心。101 只在它确实以
-                    // AAC 建成流时才挂（12-02 实测：101 以 Opus 48k 建流时
-                    // 本机解码全部 -50，桥这边也就一个包都收不到）。
-                    if (type.intValue == 102 || type.intValue == 101), format.isAAC {
+                    // 音频桥 tap：主流 102（音乐）把裸 AAC 帧直接多喂一份给车机
+                    // 核心；101（导航播报/提示音）也一律挂上——它若拿到 Opus/PCM，
+                    // CarPlayAudio 会在本机解成 PCM、再编成 AAC-LC 送桥。
+                    if type.intValue == 102 || type.intValue == 101 {
                         let streamType = type.intValue
-                        output.onEncodedAudio = { [weak self] samples, stamp in
-                            self?.onEncodedAudio?(streamType, samples, stamp, format)
+                        output.onEncodedAudio = { [weak self] samples, stamp, bridged in
+                            self?.onEncodedAudio?(streamType, samples, stamp, bridged)
                         }
                     }
                     // Keep calls and Siri on the iPhone; only intended playback goes to LAN viewers.
@@ -83,12 +82,10 @@ final class CarPlayMediaSession {
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
-                    // 101（导航播报）改成声明纯 PCM（0x8800）后，iPhone 理当
-                    // 给 PCM（本机 Int16→Float 直通，能播）。若仍给 Opus
-                    // （48k 在本机 AVAudioConverter 上回 -50 解不开）则显式告警，
-                    // 说明 PCM 声明也没拦住，要另想办法。
-                    if type.intValue == 101, format.isOpus {
-                        onLog?(CWL("音频流 {1}：声明只要 PCM（0x8800），iPhone 仍给了 {2}——本机解不开，导航播报不会有声音", [String(describing: type), String(describing: format.name)]))
+                    // 101（导航播报）：无线只能拿到 Opus/PCM，本机解成 PCM 后
+                    // 编回 AAC-LC 走音频桥送车机；桥若不通仍退回本机播放。
+                    if type.intValue == 101, !format.isAAC {
+                        onLog?(CWL("音频流 {1}：iPhone 给的是 {2} {3} Hz / {4} 声道，本机解出 PCM 后编成 AAC-LC 走音频桥送车机", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
                     }
                     if type.intValue == 102 {
                         // 主流刚建好就认领一次：开场仲裁就是在这几秒里
