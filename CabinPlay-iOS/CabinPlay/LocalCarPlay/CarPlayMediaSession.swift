@@ -83,12 +83,12 @@ final class CarPlayMediaSession {
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
-                    // 101（导航播报）没按我们声明的 AAC 建流时的显式告警。
-                    // 12-02 两轮实测：声明 AAC-LC 后 iPhone 仍可能塞 Opus 48k，
-                    // 而本机 AVAudioConverter 解 Opus 48k 一律 -50，播报等于哑的。
-                    // 这一行出现就说明「声明 AAC」这条路走不通，要换 PCM 方案。
-                    if type.intValue == 101, !format.isAAC {
-                        onLog?(CWL("音频流 {1}：声明只要 AAC-LC，iPhone 仍给了 {2}——本机解不开，导航播报不会有声音。需要改用 PCM 声明（0x8800）再本机重编码 AAC", [String(describing: type), String(describing: format.name)]))
+                    // 101（导航播报）改成声明纯 PCM（0x8800）后，iPhone 理当
+                    // 给 PCM（本机 Int16→Float 直通，能播）。若仍给 Opus
+                    // （48k 在本机 AVAudioConverter 上回 -50 解不开）则显式告警，
+                    // 说明 PCM 声明也没拦住，要另想办法。
+                    if type.intValue == 101, format.isOpus {
+                        onLog?(CWL("音频流 {1}：声明只要 PCM（0x8800），iPhone 仍给了 {2}——本机解不开，导航播报不会有声音", [String(describing: type), String(describing: format.name)]))
                     }
                     if type.intValue == 102 {
                         // 主流刚建好就认领一次：开场仲裁就是在这几秒里
