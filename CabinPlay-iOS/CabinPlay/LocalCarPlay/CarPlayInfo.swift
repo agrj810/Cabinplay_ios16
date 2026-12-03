@@ -86,14 +86,13 @@ enum CarPlayInfo {
                 (100, "alert", 0x40008800, 0),
                 (100, "telephony", 0x70000150, 0x70000150),
                 (100, "speechRecognition", 0x20000040, 0x20000040),
-                // 101（导航播报/提示音）只声明 AAC-LC 48k：原来这里给了
-                // 0x40008800，iPhone 于是选了其中的 0x40000000（Opus 48k
-                // 单声道），而本机 AVAudioConverter 解 Opus 48k 一律回
-                // OSStatus -50（paramErr）——12-02 实测 6 次播报建流、每
-                // 次都是三连拒，一个字都没出去；同一条解码路径解 Opus 24k
-                // （通话流）却正常。换成 AAC-LC 后与音乐流同格式同采样率，
-                // 既解得开，也能原样送进车机那条音频声道。
-                (101, "default", 0x800000, 0),
+                // 101（导航播报/提示音）：12-02 两轮真机实测，把它只声明
+                // 成 AAC-LC（0x800000）行不通——iPhone 干脆不再请求任何
+                // 音频流（连 102 音乐流都消失，SETUP streams 只剩视频 110），
+                // 音乐+播报全退化到手机本地播放（蓝牙 A2DP/扬声器）。回退
+                // 0x40008800（Opus+PCM）先保住音乐流 102；101 的无声改从
+                // 解码侧修（Opus 48k 在 AVAudioConverter 上回 OSStatus -50）。
+                (101, "default", 0x40008800, 0),
                 (102, "media", 0x800000, 0)]
             info["audioFormats"] = profiles.map { type, audioType, output, input -> [String: Any] in
                 var entry: [String: Any] = ["type": type, "audioType": audioType, "audioOutputFormats": output]
