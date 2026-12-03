@@ -5,11 +5,12 @@ name: build-ipa
 # 打成 IPA 作为构建产物上传。只构建、不发发行版。
 #
 # 12-02 17:00 变更：runs-on 由 macos-26 改为 macos-15。
-# 12-03 10:00 变更：macos-15 高峰期连续 3 次排队满 15 分钟被 cancel
-# （47009338708 push / rerun / 47014580385 dispatch，均 runner_id=0），
-# 改为 macos-14（Intel，Xcode 15.x）：arm64 macos-15 高峰被挤爆，
-# Intel 池子用的人少、更容易排上；编 iOS 16 target 用 Xcode 15.x 够用，
-# Rust aarch64-apple-ios 交叉编译在 Intel 上同样支持。
+# 12-03 10:00 变更：macos-15（arm64）高峰连续 3 次排队满 15 分钟被
+# cancel（47009338708 push / rerun / 47014580385 dispatch，均
+# runner_id=0）；macos-14 标签已退役、2 秒即被 cancel。改用
+# macos-15-intel（Intel，4 CPU）：arm64 高峰被挤爆，Intel 池子用的人
+# 少、更容易排上；编 iOS 16 target 够用，Rust aarch64-apple-ios
+# 交叉编译在 Intel 上同样支持。
 
 on:
   workflow_dispatch:
@@ -23,7 +24,7 @@ concurrency:
 jobs:
   ipa:
     name: unsigned-ipa
-    runs-on: macos-14
+    runs-on: macos-15-intel
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
