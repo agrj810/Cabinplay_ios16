@@ -283,6 +283,9 @@ struct ContentView: View {
             appendLog(bannerLine(scope: "Carlink"))
             bleProbe.onLog = { appendLog($0) }
             bleProbe.onServerInfo = { handleUCarServerInfo($0) }
+            // 免码自动连接：扫到配对过的车机后直接进整轮流程（和手点
+            // 「连接车机」同一条路，只是不经过按键）。
+            bleProbe.onAutoConnectReady = { connectCarFlow() }
             localSession.onLog = { appendLog($0) }
             localSession.onPreviewConfig = { record, codec in
                 decoder.configure(codec: codec == .h265 ? 2 : 1, config: record)
@@ -317,6 +320,12 @@ struct ContentView: View {
             // 弹，点过之后不会再打扰。
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 WiFiNameAccess.shared.requestAuthorization { _ in }
+            }
+            // 免码自动连接：本机留过配对记录就自己开始扫描，扫到车机
+            // 自动连（见 BleProbe.armAutoConnectIfPaired）。稍等一秒让
+            // 首屏先渲染，再拉起蓝牙。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                bleProbe.armAutoConnectIfPaired()
             }
         }
     }
@@ -630,6 +639,14 @@ struct ContentView: View {
             carLinkRunning = (state != .idle && state != .ended)
             if state == .negotiating || state == .playing {
                 clinkFlow.noteHit()
+                // 鉴权已过：核心刚把这一轮的 peer 密钥写进 peer-<车机IP>.key，
+                // 立刻回收成按车机身份存的「身份密钥」——车机下轮换 IP 也
+                // 能免码，这是「已配对就不重复输码」的关键一环。
+                let unitKey = bleProbe.foundDeviceId ?? lastCarDeviceId
+                if ClinkTrust.publish(headUnit: flowCarIP, unitKey: unitKey) {
+                    appendLog("CarLink 已存配对：本轮鉴权已过，配对密钥已按车机 \(unitKey ?? "?") 存下（下轮换 IP 也能免码）")
+                }
+                pinEntryForced = false
             }
             if state == .playing {
                 carLinkDetail = "车机 \(flowCarIP) · 本机 \(flowLocalIP) · 正在输出"
@@ -751,6 +768,18 @@ struct ContentView: View {
         let pin = blePin.trimmingCharacters(in: .whitespaces)
         let digits = pin.filter { $0.isNumber }
         let clinkPin = (4...8).contains(digits.count) ? digits : ""
+        // 免码的关键一步：核心按车机 IP 存 peer 密钥，而车机每轮热点地址
+        // 都在变（.101/.125/.254 实测），换 IP 后核心读不到上一轮的密钥，
+        // 就会重新走完整配对、要配对码。这里按车机蓝牙 deviceId 存的
+        // 「身份密钥」先铺到这一轮的 peer-<车机IP>.key 上，核心鉴权就能
+        // 直接走已配对（QUICK），不问码。
+        let unitKey = bleProbe.foundDeviceId ?? lastCarDeviceId
+        let trustRestored = ClinkTrust.restore(headUnit: carIP, unitKey: unitKey)
+        if trustRestored {
+            appendLog("CarLink 已存配对：已把车机 \(unitKey ?? "?") 的身份密钥铺到 \(carIP) 的信任路径，这轮走免码（核心不用再要配对码）")
+        } else if ClinkTrust.hasStable(unitKey: unitKey) {
+            appendLog("CarLink 已存配对：车机 \(unitKey ?? "?") 的身份密钥没铺成（文件读写失败），这轮可能仍会要配对码")
+        }
         let started = CarLinkCore.shared.start(headUnit: carIP, local: localIP,
                                     pin: clinkPin, stateDir: clinkStateDirectory,
                                     width: UInt32(targetSize.0), height: UInt32(targetSize.1),

@@ -40,6 +40,9 @@ final class BleProbe: NSObject, ObservableObject {
     /// 收到 ServerInfo 后回调（主线程）。不要求带 ipAddress——组网与
     /// 车机地址推导在上层（UCarNetworkJoiner + ContentView）完成。
     var onServerInfo: ((UCarServerInfo) -> Void)?
+    /// 免码自动连接命中配对过的车机时回调（主线程）：上层从这里进整轮
+    /// 连接流程（和手点「连接车机」走同一条路，只是不经过用户按键）。
+    var onAutoConnectReady: (() -> Void)?
 
     private var central: CBCentralManager?
     private var wantScanning = false
@@ -102,6 +105,15 @@ final class BleProbe: NSObject, ObservableObject {
     private var clientInfoTypeIndex = 0
     /// 本轮是否已完整走到 ServerInfo（断线自动重连的判定依据）。
     private var sessionEstablished = false
+    /// 本 App 启动后是否已挂上「免码自动连接」（只挂一次）。
+    private var autoConnectArmed = false
+    /// 这次运行是否已经尝试过「启动即自动连接」——每个进程只做一次，
+    /// 视图重新出现时不再重复拉起扫描。
+    private var autoConnectOfferUsed = false
+    /// 免码这轮没等到 ServerInfo 时，是否已经用上次记下的配对码自动重试过。
+    private var pinRetryUsed = false
+    /// 这轮是否已经试过「空凭据＋已存配对」这一路（两个方向各只试一次）。
+    private var emptyCredentialTried = false
     /// 断线后已自动重连的次数（每轮手动连接清零，最多自动重连 1 次）。
     private var autoReconnectAttempts = 0
     /// 正在等自动重连的车机 deviceId（重新扫到它就自动用令牌连）。
@@ -182,6 +194,8 @@ final class BleProbe: NSObject, ObservableObject {
         clientInfoTypes = []
         clientInfoTypeIndex = 0
         clientInfoWriteRetried = false
+        pinRetryUsed = false
+        emptyCredentialTried = true
         lastServerInfo = nil
         clientInfoWritten = false
         serverInfoSubscribed = false
@@ -322,13 +336,16 @@ final class BleProbe: NSObject, ObservableObject {
 
     // MARK: - 连接流程（阶段A）
 
-    /// 连接按钮入口：输了 6 位码走输码连接；没输码但存有这台车机的令牌，走免码重连。
+    /// 连接按钮入口：没输码时优先「静默免码」——用上次这台车认过的配对码
+    /// 直接发（用户不用手输），没有记过码再走已存配对/令牌路径。
     func connect(pin: String) {
         let trimmed = pin.trimmingCharacters(in: .whitespaces)
         if trimmed.count == 6 {
             connectWithPin(trimmed)
         } else if hasStoredToken {
             connectWithToken()
+        } else if let deviceId = foundDeviceId, let saved = savedPin(for: deviceId) {
+            connectWithSavedPin(saved)
         } else if hasPairedRecord {
             connectWithPairedRecord()
         } else if trimmed.isEmpty {
@@ -336,6 +353,25 @@ final class BleProbe: NSObject, ObservableObject {
         } else {
             log("UCar 连接：配对码要是 6 位，现在是 \(trimmed.count) 位，先输对再连")
         }
+    }
+
+    /// 用这台车上次认过的配对码静默连接（用户没输任何东西）。车机的码
+    /// 要是每轮都换，这轮会失败并自动退到「已存配对」再试一次，最后才
+    /// 让用户手输——不会比手动路更差。
+    func connectWithSavedPin(_ pin: String) {
+        guard let peripheral = foundPeripheral ?? target else {
+            log("UCar 连接：还没发现车机，先点「开始探测」，等卡片显示发现车机再连")
+            return
+        }
+        pendingPin = pin
+        flowCredential = pin
+        flowUsesToken = false
+        flowUsesPairedRecord = true
+        pinRetryUsed = true
+        autoReconnectAttempts = 0
+        autoReconnectDeviceId = nil
+        log("UCar 连接：用上次这台车认过的配对码静默连接（不用你手输，码尾 **\(pin.suffix(2))）")
+        beginFlow(peripheral: peripheral, credentialDescription: "已记配对码免码 **\(pin.suffix(2))")
     }
 
     /// 用户在卡片上输好配对码点「连接车机」后调用。
@@ -353,6 +389,7 @@ final class BleProbe: NSObject, ObservableObject {
         flowCredential = trimmed
         flowUsesToken = false
         flowUsesPairedRecord = false
+        pinRetryUsed = false
         autoReconnectAttempts = 0
         autoReconnectDeviceId = nil
         beginFlow(peripheral: peripheral, credentialDescription: "配对码 **\(trimmed.suffix(2))")
@@ -418,6 +455,52 @@ final class BleProbe: NSObject, ObservableObject {
         return (token?.isEmpty == false) ? token : nil
     }
 
+    /// 这台车上一次配对用过的 6 位码（ServerInfo 到手后落盘）。免码这轮
+    /// 万一车机临时要码，就用它静默重试，不再弹输入框让用户手输。
+    func savedPin(for deviceId: String) -> String? {
+        let pin = UserDefaults.standard.string(forKey: "ucar.lastPin.\(deviceId)")
+        return (pin?.count ?? 0) >= 4 ? pin : nil
+    }
+
+    /// 上次连过的车机的配对码（上层在不清楚 deviceId 的场合用）。
+    func savedPinForLastUnit() -> String? {
+        guard let deviceId = UserDefaults.standard.string(forKey: "cabinplay.lastCarDeviceId") else { return nil }
+        return savedPin(for: deviceId)
+    }
+
+    /// App 启动时挂上免码自动连接：本机留过这台车机的配对记录（或重连
+    /// 令牌）就自己开始扫描，扫到车机自动连过去，用户不用点任何按钮。
+    /// 没有配对记录就什么都不做——第一次仍按老流程输一次码。
+    func armAutoConnectIfPaired() {
+        guard !autoConnectOfferUsed else { return }
+        autoConnectOfferUsed = true
+        let lastDeviceId = UserDefaults.standard.string(forKey: "cabinplay.lastCarDeviceId") ?? ""
+        let paired = hasStoredToken || hasPairedRecord || pairedRecordExists(for: lastDeviceId)
+        guard paired else {
+            log("免码自动连接：本机还没有这台车机的配对记录，第一次仍要输车机屏幕上的 6 位码——配对成功后以后启动就自动连")
+            return
+        }
+        autoConnectArmed = true
+        log("免码自动连接：本机存有配对记录，开始自动扫描；扫到车机就自动免码连过去，不用点「开始探测」和「连接车机」")
+        if !scanning { toggle() }
+        // 扫不到就自己收手省电：两分钟还没见到车机就停下扫描，并留一句
+        // 人话提示（上车后再点「开始探测」即可）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { [weak self] in
+            guard let self, self.autoConnectArmed else { return }
+            self.autoConnectArmed = false
+            if self.scanning { self.toggle() }
+            self.log("免码自动连接：120 秒没扫到车机，先停下扫描省电；上车后点「开始探测」再试")
+        }
+    }
+
+    /// 扫到配对过的车机后由发现回调触发：交给上层进整轮连接流程。
+    private func fireAutoConnect() {
+        guard autoConnectArmed, flowCredential == nil else { return }
+        autoConnectArmed = false
+        log("免码自动连接：已扫到配对过的车机 \(foundDeviceId ?? "?")，自动开始连接流程（不输码）")
+        onAutoConnectReady?()
+    }
+
     /// 凭据与 type 候选链就位后，真正跑连接流程（输码/令牌共用）。
     private func beginFlow(peripheral: CBPeripheral, credentialDescription: String) {
         // 防重复触发（13:50 实测教训）：入网等待期间用户又点了一次「连接
@@ -430,6 +513,7 @@ final class BleProbe: NSObject, ObservableObject {
         }
         clientInfoWritten = false
         clientInfoWriteRetried = false
+        emptyCredentialTried = (flowCredential ?? "").isEmpty
         watchdogReconnectUsed = false
         watchdogReconnectShield = false
         // type 候选链（CarWith y8/h.java M() 口径）：type 是手机声明的协议代际，
@@ -566,8 +650,42 @@ final class BleProbe: NSObject, ObservableObject {
             if self.clientInfoTypeIndex + 1 < self.clientInfoTypes.count {
                 self.clientInfoTypeIndex += 1
                 let next = self.clientInfoTypes[self.clientInfoTypeIndex]
-                self.log("UCar 连接：type=\(self.clientInfoTypes[self.clientInfoTypeIndex - 1]) 写完 10 秒没等到 ServerInfo，自动换 type=\(next) 重写 ClientInfo（候选 \(self.clientInfoTypeIndex + 1)/\(self.clientInfoTypes.count)）")
+                self.log("UCar 连接：type=\(self.clientInfoTypes[self.clientInfoTypeIndex - 1]) 写完 \(Int(Self.serverInfoWait(self.flowUsesPairedRecord))) 秒没等到 ServerInfo，自动换 type=\(next) 重写 ClientInfo（候选 \(self.clientInfoTypeIndex + 1)/\(self.clientInfoTypes.count)）")
                 self.clientInfoWritten = false
+                self.flowPhase = .writingClientInfo
+                self.maybeWriteClientInfo()
+                return
+            }
+            // 免码这轮把 type 链试完还没等到 ServerInfo：先换另一条免码
+            // 凭据再试一次，都不成才让用户手输。
+            //   1）这轮是「空凭据（已存配对）」，而本机记过这台车的码 →
+            //      静默拿码重试一次；
+            //   2）这轮已经用过记下的码、车机没认（多半码每轮都换），而
+            //      本机还有配对记录 → 退回空凭据再试一次。
+            // 两个方向各只试一次，不会死循环。
+            if self.flowUsesPairedRecord, !self.pinRetryUsed,
+               let deviceId = self.foundDeviceId, let saved = self.savedPin(for: deviceId) {
+                self.pinRetryUsed = true
+                self.log("UCar 连接：免码这轮把 type 链试完都没等到 ServerInfo，改用上次记下的配对码自动重试一次（不用你手输）")
+                self.pendingPin = saved
+                self.flowCredential = saved
+                self.flowUsesPairedRecord = true
+                self.flowUsesToken = false
+                self.clientInfoWritten = false
+                self.clientInfoTypeIndex = 0
+                self.flowPhase = .writingClientInfo
+                self.maybeWriteClientInfo()
+                return
+            }
+            if self.flowUsesPairedRecord, !self.emptyCredentialTried, self.hasPairedRecord {
+                self.emptyCredentialTried = true
+                self.log("UCar 连接：记下的配对码车机没认（车机的码可能每轮都换），退回「空凭据＋已存配对」再试一次")
+                self.pendingPin = nil
+                self.flowCredential = ""
+                self.flowUsesPairedRecord = true
+                self.flowUsesToken = false
+                self.clientInfoWritten = false
+                self.clientInfoTypeIndex = 0
                 self.flowPhase = .writingClientInfo
                 self.maybeWriteClientInfo()
                 return
@@ -576,8 +694,14 @@ final class BleProbe: NSObject, ObservableObject {
             self.log("UCar 连接：type 候选链 \(self.clientInfoTypes.map { String($0) }.joined(separator: "/")) 全部试完都没等到 …102 的 ServerInfo——可能配对码不对、车机没认，或车机要先在屏幕上确认。把车机屏幕情况和这份日志一起发回来看")
         }
         serverInfoTimeout = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.serverInfoWait(flowUsesPairedRecord), execute: item)
     }
+
+    /// 等 ServerInfo 的窗口：正常输码轮 10 秒（实测车机 1 秒内必回，
+    /// 给足余量）；免码轮缩到 6 秒——免码要依次试两种凭据（记下的码／
+    /// 空凭据），各带 2 个 type 候选，10 秒一轮会顶到车机 BLE 约 30 秒
+    /// 的会话看门狗，缩到 6 秒整条链才赶得上看门狗之前走完。
+    private static func serverInfoWait(_ paired: Bool) -> TimeInterval { paired ? 6 : 10 }
 
     /// 组装 ClientInfo（字段依据 BLE-SPEC §4.1）。credential 是配对码或已存令牌。
     private func buildClientInfo(credential: String) -> (jsonData: Data?, maskedJSON: String, notes: [String]) {
@@ -694,6 +818,12 @@ final class BleProbe: NSObject, ObservableObject {
         if let auth = info.authentication, let deviceId = foundDeviceId {
             UserDefaults.standard.set(auth, forKey: "ucar.authToken.\(deviceId)")
             hasStoredToken = true
+        }
+        // 这一轮的配对码被车机认了（ServerInfo 已回），按车机记下：免码
+        // 这轮万一失败，下次直接用它静默重试，不再让用户手输。
+        if let pin = pendingPin, pin.count >= 4, let deviceId = foundDeviceId {
+            UserDefaults.standard.set(pin, forKey: "ucar.lastPin.\(deviceId)")
+            log("UCar 连接：这轮配对码已被车机认下，按车机 \(deviceId) 记存（免码失败时可自动重试，不用再手输）")
         }
         // 不再等 ipAddress：CarWith 实证安卓根本不用这个字段（只打日志），
         // 车机 IP 来自组网结果（组主地址）。本车 ServerInfo 就没这个字段，
@@ -819,6 +949,19 @@ extension BleProbe: CBCentralManagerDelegate {
                     log("UCar 连接：自动重连——重新发现车机 \(deviceId)，用已存令牌免码连接")
                     connectWithToken()
                     return
+                }
+                // 免码自动连接：启动时挂了自动连接、这台车机也配对过，
+                // 扫到就自己走整轮流程，不用用户点按钮。只认上次连过的
+                // 那台车机（deviceId 对得上），免得在别处扫到别的车机
+                // 也自作主张连上去。
+                if autoConnectArmed, hasStoredToken || hasPairedRecord {
+                    let lastId = UserDefaults.standard.string(forKey: "cabinplay.lastCarDeviceId")
+                    if let lastId, !lastId.isEmpty, lastId != deviceId {
+                        log("免码自动连接：扫到的车机 \(deviceId) 不是上次连过的那台（\(lastId)），不自动连")
+                    } else {
+                        fireAutoConnect()
+                        return
+                    }
                 }
             }
         }

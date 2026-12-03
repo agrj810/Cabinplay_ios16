@@ -418,7 +418,7 @@ struct DashboardView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if blePaired {
-                Text("输一次码重新配对；配对成功后又能免码连")
+                Text("已配对：打开 App 会自动扫描并连上车机，不用输码、不用点按钮；车机要是把手机忘了，点下面这行重新配对")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
