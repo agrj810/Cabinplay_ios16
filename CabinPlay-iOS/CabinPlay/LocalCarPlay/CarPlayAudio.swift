@@ -112,6 +112,10 @@ final class CarPlayAudio {
     /// 音乐包全被当成"通话中"丢掉。靠"没数据 + 系统没通话"兜底释放。
     private var voiceWatchdog: DispatchSourceTimer?
     private var lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
+    /// 只对"被 releaseDuplex 放开过"的麦克风做重接：刚建流的实例也带
+    /// microphone，如果不加这道门，首包会先重接一次、起播块再 start 一次，
+    /// 同一个 inputNode 装两个 tap -> AVAudioEngine 抛异常 -> 整段闪退。
+    private var micReleased = false
     #if os(iOS)
     private static var hasSpeakerOverride = false
     #endif
@@ -533,6 +537,7 @@ final class CarPlayAudio {
             if self.duplexRegistered { self.duplexRegistered = false }
             self.stopVoiceWatchdog()
             if let microphone = self.microphone {
+                self.micReleased = true
                 DispatchQueue.main.async { microphone.suspendCapture() }
             }
         }
@@ -540,7 +545,8 @@ final class CarPlayAudio {
 
     /// 100 流再来包时把麦克风接回去（同一个流不会重建，setUp 只做一次）。
     private func resumeDuplexIfNeeded() {
-        guard streamType == 100, let microphone, !duplexRegistered else { return }
+        guard micReleased, streamType == 100, let microphone, !duplexRegistered else { return }
+        micReleased = false
         duplexRegistered = true
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
@@ -777,6 +783,9 @@ private final class NativeMicrophone {
     private var converter: AVAudioConverter?
     private var active = true
     private var installedTap = false
+    /// 授权回调是异步的，期间 start() 可能被再叫一次（起播块与重接路径
+    /// 同时命中）；重复进 beginCapture 会在同一 inputNode 上装两个 tap。
+    private var starting = false
     private var pending = Data()
     private var failures = 0
     var onLog: ((String) -> Void)?
@@ -786,11 +795,14 @@ private final class NativeMicrophone {
         connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!, using: .udp)
     }
     func start() {
-        guard active else { return }
+        guard active, !installedTap, !starting else { return }
+        starting = true
         #if os(iOS)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
-                guard let self, self.active else { return }
+                guard let self else { return }
+                self.starting = false
+                guard self.active, !self.installedTap else { return }
                 if granted { self.beginCapture() }
                 else { self.onLog?(CWL("麦克风权限被拒绝，语音输入不可用")) }
             }
@@ -800,6 +812,7 @@ private final class NativeMicrophone {
         #endif
     }
     private func beginCapture() {
+        guard active, !installedTap else { return }
         do {
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
             let input = engine.inputNode.outputFormat(forBus: 0)
