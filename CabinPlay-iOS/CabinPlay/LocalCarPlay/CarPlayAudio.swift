@@ -101,21 +101,28 @@ final class CarPlayAudio {
     private static var playingStreams = 0
     // 通话/语音流在场时暂停音乐：iOS 同一时刻只有一个类别，通话流会把
     // 类别切到 playAndRecord + 扬声器，音乐留在 A2DP 上会来回跳。
-    private static var telephonyDepth = 0
+    //
+    // 记账方式（12-05 通话记账）：不是一个总深度，而是按「流 + 用途」两本
+    // 账：audio:<connectionID> 表示这条 100 流真的在送音频，mic:<connectionID>
+    // 表示它的麦克风在采。谁停了就放谁的键，最后一个键离开才退出通话模式。
+    // 短信朗读既不走 CXCall、也未必发 TEARDOWN，只靠系统事件会永远以为在通话。
+    private static var callUsers: Set<String> = []
     private static let telephonyLock = NSLock()
     private static let musicInstances = NSHashTable<CarPlayAudio>.weakObjects()
     private var duplexRegistered = false
     // 只有真被通话按停过的流，通话结束才恢复；没在播的流不抢跑。
     private var suspendedByTelephony = false
     /// 通话/Siri 语音流的静默看门狗：CarPlay 的 100 流在挂断后不保证发
-    /// TEARDOWN，实例不复位 -> telephonyDepth 永远是 1 -> 麦克风一直亮、
-    /// 音乐包全被当成"通话中"丢掉。靠"没数据 + 系统没通话"兜底释放。
+    /// TEARDOWN，实例不复位 -> 通话账永远挂着 -> 麦克风一直亮、音乐包全被
+    /// 当成"通话中"丢掉。靠"没数据 + 系统没通话"兜底只释放本流的账。
     private var voiceWatchdog: DispatchSourceTimer?
     private var lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
     /// 只对"被 releaseDuplex 放开过"的麦克风做重接：刚建流的实例也带
     /// microphone，如果不加这道门，首包会先重接一次、起播块再 start 一次，
     /// 同一个 inputNode 装两个 tap -> AVAudioEngine 抛异常 -> 整段闪退。
     private var micReleased = false
+    /// 100 流的 audio 键只记一次：首包记，停流放。
+    private var audioCallRegistered = false
     #if os(iOS)
     private static var hasSpeakerOverride = false
     #endif
@@ -148,7 +155,7 @@ final class CarPlayAudio {
         guard active else { return }
         // 通话/语音期间不接受音乐包：这些包已经过期，排进队列只会在
         // 通话结束后一次性砸出来。
-        if Self.telephonyDepth > 0, microphone == nil { return }
+        if Self.hasActiveCalls, streamType != 100, microphone == nil { return }
         do {
             let packet = try cipher.receive(wire)
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
@@ -158,6 +165,10 @@ final class CarPlayAudio {
             // （挂断再打进来不会重建流，只靠 init 里那一次会永远没麦克风）。
             if streamType == 100 {
                 lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
+                if !audioCallRegistered {
+                    audioCallRegistered = true
+                    Self.acquireCall("audio:\(connectionID)", reason: "100 流开始送音频")
+                }
                 resumeDuplexIfNeeded()
             }
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
@@ -239,7 +250,7 @@ final class CarPlayAudio {
                 if microphone != nil {
                     duplexRegistered = true
                     lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
-                    Self.beginTelephony()
+                    Self.acquireCall("mic:\(connectionID)", reason: "麦克风起采")
                     startVoiceWatchdog()
                 }
                 if let microphone {
@@ -388,8 +399,13 @@ final class CarPlayAudio {
         if streamType == 102 {
             onLog?(CWL("音频流 102 接收实例已停，本实例累计收到 {1} 个包", [String(describing: packets)]))
         }
-        if duplexRegistered { duplexRegistered = false; Self.endTelephony() }
+        if duplexRegistered { duplexRegistered = false }
         stopVoiceWatchdog()
+        if audioCallRegistered {
+            audioCallRegistered = false
+            Self.releaseCall("audio:\(connectionID)", reason: "100 流停止")
+        }
+        Self.releaseCall("mic:\(connectionID)", reason: "100 流停止")
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         bridgePCM.removeAll(); bridgeEncoder = nil; bridgeFormat = nil; navigationBridged = false
@@ -446,50 +462,67 @@ final class CarPlayAudio {
         return nil
     }
 
-    /// 通话开始：把正在放的音乐暂停，避免类别切换时来回跳。
-    private static func beginTelephony() {
+    static var hasActiveCalls: Bool {
+        telephonyLock.lock(); defer { telephonyLock.unlock() }
+        return !callUsers.isEmpty
+    }
+
+    /// 记账：第一个用户进来才进通话模式。
+    private static func acquireCall(_ key: String, reason: String) {
         telephonyLock.lock()
-        telephonyDepth += 1
-        let first = telephonyDepth == 1
+        let first = callUsers.isEmpty
+        let inserted = callUsers.insert(key).inserted
         telephonyLock.unlock()
-        guard first else { return }
+        guard inserted else { return }
+        if first { enterCallMode(reason: reason) }
+    }
+
+    /// 记账：最后一个用户离开才退出通话模式。
+    private static func releaseCall(_ key: String, reason: String) {
+        telephonyLock.lock()
+        let removed = callUsers.remove(key) != nil
+        let last = callUsers.isEmpty
+        telephonyLock.unlock()
+        guard removed else { return }
+        if last { finishTelephony(reason: reason) }
+    }
+
+    /// 通话开始：把正在放的音乐暂停，避免类别切换时来回跳。
+    private static func enterCallMode(reason: String) {
         for instance in musicInstances.allObjects {
             instance.suspendForTelephony()
         }
         #if os(iOS)
         // 通话结束的真实信号：CarPlay 的 100 流挂断后不保证发 TEARDOWN，
-        // 只看流生命周期会一直以为还在通话。
+        // 只看流生命周期会一直以为还在通话。这一路只做「快路径」，
+        // 真正兜底的是按流记账 + 静默看门狗。
         CallStateMonitor.shared.onAllCallsEnded = {
             CarPlayAudio.releaseTelephony(reason: "系统报告通话结束")
         }
         CallStateMonitor.shared.start()
         #endif
-        routeLogSink?(CWL("通话开始：音乐暂停"))
+        routeLogSink?(CWL("{1}：音乐暂停（在册 {2}）", [reason, String(describing: callUserSummary())]))
     }
 
-    /// 通话结束：把类别恢复成能走蓝牙的音乐类别，再让音乐继续。
-    private static func endTelephony() {
-        telephonyLock.lock()
-        telephonyDepth = max(0, telephonyDepth - 1)
-        let last = telephonyDepth == 0
-        telephonyLock.unlock()
-        guard last else { return }
-        finishTelephony(reason: "通话结束")
+    private static func callUserSummary() -> String {
+        telephonyLock.lock(); defer { telephonyLock.unlock() }
+        return callUsers.sorted().joined(separator: ",")
     }
 
-    /// 不管流有没有 TEARDOWN，直接把"通话独占地"全部放掉：深度清零、
+    /// 不管流有没有 TEARDOWN，直接把"通话独占"全部放掉：账清零、
     /// 麦克风停采、类别回音乐、被压住的音乐继续。挂断后麦克风一直亮、
-    /// 歌起不来就是缺这个出口。
+    /// 歌起不来就是缺这个出口。系统明确说通话结束时走这条。
     static func releaseTelephony(reason: String) {
         telephonyLock.lock()
-        let busy = telephonyDepth > 0
-        telephonyDepth = 0
+        let busy = !callUsers.isEmpty
+        let before = callUsers.sorted().joined(separator: ",")
+        callUsers.removeAll()
         telephonyLock.unlock()
         guard busy else { return }
         for instance in musicInstances.allObjects {
             instance.releaseDuplex()
         }
-        finishTelephony(reason: reason)
+        finishTelephony(reason: reason + "（释放 " + before + "）")
     }
 
     private static func finishTelephony(reason: String) {
@@ -536,6 +569,8 @@ final class CarPlayAudio {
             guard let self else { return }
             if self.duplexRegistered { self.duplexRegistered = false }
             self.stopVoiceWatchdog()
+            self.audioCallRegistered = false
+            Self.releaseCall("mic:\(self.connectionID)", reason: "麦克风释放")
             if let microphone = self.microphone {
                 self.micReleased = true
                 DispatchQueue.main.async { microphone.suspendCapture() }
@@ -553,7 +588,7 @@ final class CarPlayAudio {
         try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
         try? session.setActive(true)
         #endif
-        Self.beginTelephony()
+        Self.acquireCall("mic:\(connectionID)", reason: "麦克风重接")
         lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
         startVoiceWatchdog()
         DispatchQueue.main.async { microphone.start() }
@@ -581,9 +616,12 @@ final class CarPlayAudio {
         #else
         let callActive = false
         #endif
-        guard idle > 20, !callActive else { return }
-        onLog?(CWL("语音流已 {1} 秒没有数据、系统也没有通话：释放麦克风并恢复音乐", [String(format: "%.0f", idle)]))
-        Self.releaseTelephony(reason: "语音流静默超时")
+        // 4 秒足够覆盖"两句朗读之间"的间隙，又不至于让下一条短信撞上
+        // 上一段还占着麦克风的窗口。真有通话在走时不抢跑。
+        guard idle > 4, !callActive else { return }
+        onLog?(CWL("语音流已 {1} 秒没有数据、系统也没有通话：只释放本流的账", [String(format: "%.0f", idle)]))
+        Self.releaseCall("audio:\(connectionID)", reason: "语音流静默")
+        releaseDuplex()
     }
 
     /// 中断（来电、系统抢占）结束后重新激活会话并把播放器接回去；
