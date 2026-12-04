@@ -2,6 +2,9 @@
 import Foundation
 import AVFoundation
 import CryptoKit
+#if os(iOS)
+import CallKit
+#endif
 import Darwin
 import Network
 
@@ -104,6 +107,11 @@ final class CarPlayAudio {
     private var duplexRegistered = false
     // 只有真被通话按停过的流，通话结束才恢复；没在播的流不抢跑。
     private var suspendedByTelephony = false
+    /// 通话/Siri 语音流的静默看门狗：CarPlay 的 100 流在挂断后不保证发
+    /// TEARDOWN，实例不复位 -> telephonyDepth 永远是 1 -> 麦克风一直亮、
+    /// 音乐包全被当成"通话中"丢掉。靠"没数据 + 系统没通话"兜底释放。
+    private var voiceWatchdog: DispatchSourceTimer?
+    private var lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
     #if os(iOS)
     private static var hasSpeakerOverride = false
     #endif
@@ -142,6 +150,12 @@ final class CarPlayAudio {
             let arrival = DispatchTime.now().uptimeNanoseconds / 1000
             // Decode every accepted compressed packet to preserve the codec's overlap state.
             packets += 1
+            // 通话/朗读的 100 流：记一次到达时刻，并在被释放过之后把麦克风接回来
+            // （挂断再打进来不会重建流，只靠 init 里那一次会永远没麦克风）。
+            if streamType == 100 {
+                lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
+                resumeDuplexIfNeeded()
+            }
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
             // 音频桥 tap：解码前把裸 AAC 访问单元多喂一份出去（送车机），
@@ -150,15 +164,18 @@ final class CarPlayAudio {
             let stamp = browserTimestamp(packet.timestamp, arrival: arrival)
             if let onEncodedAudio, format.isAAC {
                 onEncodedAudio(packet.samples, stamp, format)
+                // 100（通话/朗读）本来就是 AAC：桥收了就直接以车机为准，
+                // 不再让本机扬声器重复播一遍（通话时 iPhone 就在车里）。
+                if streamType == 100 { navigationBridged = true }
             }
             guard let buffer = try decoder.decode(packet.samples) else { return }
-            if let onEncodedAudio, !format.isAAC, streamType == 101 {
+            if let onEncodedAudio, !format.isAAC, (streamType == 101 || streamType == 100) {
                 forwardNavigation(buffer, stamp: stamp)
             }
             // 车机自己在放这条声音：解码保持编解码器状态，但不起本机引擎。
             // 102（媒体流）一律让位；101（语音/提示）只有在包真的喂进了车机
             // 核心之后才让位——桥断掉时它还能在本机出声。
-            if Self.carPlaysAudio, (streamType == 102 || (streamType == 101 && navigationBridged)), onBrowserAudio == nil { return }
+            if Self.carPlaysAudio, (streamType == 102 || ((streamType == 101 || streamType == 100) && navigationBridged)), onBrowserAudio == nil { return }
             if let onBrowserAudio {
                 onBrowserAudio(buffer, stamp)
                 return
@@ -217,7 +234,9 @@ final class CarPlayAudio {
                 playing = true; Self.playingStreams += 1
                 if microphone != nil {
                     duplexRegistered = true
+                    lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
                     Self.beginTelephony()
+                    startVoiceWatchdog()
                 }
                 if let microphone {
                     microphone.onLog = onLog
@@ -366,6 +385,7 @@ final class CarPlayAudio {
             onLog?(CWL("音频流 102 接收实例已停，本实例累计收到 {1} 个包", [String(describing: packets)]))
         }
         if duplexRegistered { duplexRegistered = false; Self.endTelephony() }
+        stopVoiceWatchdog()
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         bridgePCM.removeAll(); bridgeEncoder = nil; bridgeFormat = nil; navigationBridged = false
@@ -432,6 +452,14 @@ final class CarPlayAudio {
         for instance in musicInstances.allObjects {
             instance.suspendForTelephony()
         }
+        #if os(iOS)
+        // 通话结束的真实信号：CarPlay 的 100 流挂断后不保证发 TEARDOWN，
+        // 只看流生命周期会一直以为还在通话。
+        CallStateMonitor.shared.onAllCallsEnded = {
+            CarPlayAudio.releaseTelephony(reason: "系统报告通话结束")
+        }
+        CallStateMonitor.shared.start()
+        #endif
         routeLogSink?(CWL("通话开始：音乐暂停"))
     }
 
@@ -442,17 +470,36 @@ final class CarPlayAudio {
         let last = telephonyDepth == 0
         telephonyLock.unlock()
         guard last else { return }
+        finishTelephony(reason: "通话结束")
+    }
+
+    /// 不管流有没有 TEARDOWN，直接把"通话独占地"全部放掉：深度清零、
+    /// 麦克风停采、类别回音乐、被压住的音乐继续。挂断后麦克风一直亮、
+    /// 歌起不来就是缺这个出口。
+    static func releaseTelephony(reason: String) {
+        telephonyLock.lock()
+        let busy = telephonyDepth > 0
+        telephonyDepth = 0
+        telephonyLock.unlock()
+        guard busy else { return }
+        for instance in musicInstances.allObjects {
+            instance.releaseDuplex()
+        }
+        finishTelephony(reason: reason)
+    }
+
+    private static func finishTelephony(reason: String) {
         let session = AVAudioSession.sharedInstance()
         let keepAlive = BackgroundKeepAlive.holdsAudioSession
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
         if keepAlive { options.insert(.mixWithOthers) }
         try? session.setCategory(.playback, mode: .default, options: options)
         try? session.setActive(true)
-        _ = reevaluateRouteOverride(reason: "通话结束")
+        _ = reevaluateRouteOverride(reason: reason)
         for instance in musicInstances.allObjects {
             instance.resumeAfterTelephony()
         }
-        routeLogSink?(CWL("通话结束：音乐恢复，路由 {1}", [AudioOutputPolicy.routeSummary]))
+        routeLogSink?(CWL("{1}：音乐恢复，路由 {2}", [reason, AudioOutputPolicy.routeSummary]))
     }
 
     fileprivate func suspendForTelephony() {
@@ -476,6 +523,61 @@ final class CarPlayAudio {
             self.buffering = false
             self.onLog?(CWL("通话结束：本条音乐已恢复"))
         }
+    }
+
+    /// 放开这条流占的双工资源（只停采集，不销毁麦克风对象）：挂断后要让
+    /// 系统看到麦克风熄灭，同时又得能应付下一通电话打进来。
+    fileprivate func releaseDuplex() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if self.duplexRegistered { self.duplexRegistered = false }
+            self.stopVoiceWatchdog()
+            if let microphone = self.microphone {
+                DispatchQueue.main.async { microphone.suspendCapture() }
+            }
+        }
+    }
+
+    /// 100 流再来包时把麦克风接回去（同一个流不会重建，setUp 只做一次）。
+    private func resumeDuplexIfNeeded() {
+        guard streamType == 100, let microphone, !duplexRegistered else { return }
+        duplexRegistered = true
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+        try? session.setActive(true)
+        #endif
+        Self.beginTelephony()
+        lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
+        startVoiceWatchdog()
+        DispatchQueue.main.async { microphone.start() }
+        onLog?(CWL("通话/语音流重新开始：麦克风已接回"))
+    }
+
+    private func startVoiceWatchdog() {
+        guard voiceWatchdog == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 3, repeating: 3)
+        timer.setEventHandler { [weak self] in self?.checkVoiceIdle() }
+        voiceWatchdog = timer
+        timer.resume()
+    }
+
+    private func stopVoiceWatchdog() {
+        voiceWatchdog?.cancel(); voiceWatchdog = nil
+    }
+
+    private func checkVoiceIdle() {
+        guard duplexRegistered, microphone != nil else { stopVoiceWatchdog(); return }
+        let idle = ProcessInfo.processInfo.systemUptime - lastVoicePacketAt
+        #if os(iOS)
+        let callActive = CallStateMonitor.shared.hasActiveCall
+        #else
+        let callActive = false
+        #endif
+        guard idle > 20, !callActive else { return }
+        onLog?(CWL("语音流已 {1} 秒没有数据、系统也没有通话：释放麦克风并恢复音乐", [String(format: "%.0f", idle)]))
+        Self.releaseTelephony(reason: "语音流静默超时")
     }
 
     /// 中断（来电、系统抢占）结束后重新激活会话并把播放器接回去；
@@ -705,7 +807,7 @@ private final class NativeMicrophone {
                   let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
                   let converter = AVAudioConverter(from: input, to: output) else { throw ProtocolError.malformed(CWL("麦克风格式")) }
             self.converter = converter
-            connection.start(queue: .main)
+            if case .setup = connection.state { connection.start(queue: .main) }
             let slots = self.slots
             engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: input) { [weak self] buffer, _ in
                 guard slots.wait(timeout: .now()) == .success else { return }
@@ -765,6 +867,14 @@ private final class NativeMicrophone {
             if failures <= 3 { onLog?(CWL("麦克风转换失败：{1}", [String(describing: error.localizedDescription)])) }
         }
     }
+    /// 挂断/朗读结束后停采集，但保留对象与连接：下一通电话还能 start() 接回来。
+    func suspendCapture() {
+        guard active, installedTap else { return }
+        engine.inputNode.removeTap(onBus: 0); installedTap = false
+        engine.stop(); pending.removeAll()
+        onLog?(CWL("麦克风已释放（通话/朗读结束）"))
+    }
+
     func stop() {
         guard active else { return }; active = false
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
@@ -865,3 +975,29 @@ final class NativeAACEncoder {
         return Data(bytes: packet.data, count: Int(packet.byteLength))
     }
 }
+
+
+#if os(iOS)
+/// 通话状态的可靠来源：CarPlay 100 流在挂断后不一定 TEARDOWN，只靠流生命周期
+/// 收不到"通话结束"。CallKit 的 CXCallObserver 是系统级真相，直接用它。
+final class CallStateMonitor: NSObject, CXCallObserverDelegate {
+    static let shared = CallStateMonitor()
+    private let observer = CXCallObserver()
+    private var started = false
+    /// 所有通话结束时回调（主线程）。
+    var onAllCallsEnded: (() -> Void)?
+
+    func start() {
+        guard !started else { return }
+        started = true
+        observer.setDelegate(self, queue: .main)
+    }
+
+    var hasActiveCall: Bool { observer.calls.contains { !$0.hasEnded } }
+
+    func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        guard !callObserver.calls.contains(where: { !$0.hasEnded }) else { return }
+        onAllCallsEnded?()
+    }
+}
+#endif

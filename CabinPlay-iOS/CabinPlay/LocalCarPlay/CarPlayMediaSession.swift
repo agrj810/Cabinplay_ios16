@@ -64,10 +64,11 @@ final class CarPlayMediaSession {
                         connectionID: connectionID.uint64Value, format: format, microphonePort: microphonePort)
                     output.streamType = type.intValue
                     output.onLog = { [weak self] in self?.onLog?($0) }
-                    // 音频桥 tap：主流 102（音乐）把裸 AAC 帧直接多喂一份给车机
-                    // 核心；101（导航播报/提示音）也一律挂上——它若拿到 Opus/PCM，
-                    // CarPlayAudio 会在本机解成 PCM、再编成 AAC-LC 送桥。
-                    if type.intValue == 102 || type.intValue == 101 {
+                    // 音频桥 tap：102（音乐）、101（导航播报/提示音）、100（通话与
+                    // Siri/短信朗读）都挂上。100 是"车机上电话和短信没声音"的根：
+                    // 以前只挂 101/102，通话与朗读被留在 iPhone 本机播放，而通话时
+                    // iOS 已经把音频路由交给了 CarPlay，本机扬声器根本拿不到声音。
+                    if [100, 101, 102].contains(type.intValue) {
                         let streamType = type.intValue
                         output.onEncodedAudio = { [weak self] samples, stamp, bridged in
                             self?.onEncodedAudio?(streamType, samples, stamp, bridged)

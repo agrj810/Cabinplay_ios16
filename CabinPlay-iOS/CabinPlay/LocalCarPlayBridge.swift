@@ -170,6 +170,9 @@ final class LocalCarPlayBridge {
     private var announcementUntil: UInt64 = 0
     /// 播报期间被让位的音乐包数（只计数，不打日志刷屏）。
     private var audioPacketsYielded = 0
+    /// 通话/朗读（100 流）独占窗口：每来一个包往后推 0.9 秒。车机侧只有一路
+    /// AAC 解码器，通话期间音乐和播报都必须整段让位，不能交错进同一个 PID。
+    private var voiceUntil: UInt64 = 0
 
     /// 接收端 tap 到的主流 AAC 帧。hostMicros 是 CarPlayAudio 的
     /// browserTimestamp（主机开机单调时钟微秒），喂核心前必须换算到
@@ -202,7 +205,17 @@ final class LocalCarPlayBridge {
             // 一个 0.6 秒的让位窗口，窗口内的 102 包直接丢。
             let now = DispatchTime.now().uptimeNanoseconds
             var carStream = stream
-            if stream == 101 {
+            if stream == 100 {
+                // 通话/Siri 朗读优先级最高：音乐、导航播报全部让位。
+                carStream = 102
+                if self.voiceUntil <= now {
+                    self.onLog?("音频桥：通话/朗读接管车机音频声道（AAC-LC \(format.sampleRate) Hz / \(format.channels) 声道），音乐与播报期间让位")
+                }
+                self.voiceUntil = now + 900_000_000
+            } else if now < self.voiceUntil {
+                self.audioPacketsYielded += 1
+                return
+            } else if stream == 101 {
                 carStream = 102
                 if self.announcementUntil <= now {
                     self.onLog?("音频桥：导航播报/提示音接管车机音频声道（AAC-LC \(format.sampleRate) Hz / \(format.channels) 声道），音乐在播报期间让位")
