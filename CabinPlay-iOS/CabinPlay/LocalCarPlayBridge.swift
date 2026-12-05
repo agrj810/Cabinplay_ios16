@@ -38,9 +38,6 @@ final class LocalCarPlayBridge {
     private var keyFrameRequester: (() -> Void)?
     private var keyFrameRequestWork: DispatchWorkItem?
 
-    /// 车机屏上是否已经有过真实画面（首帧门是否已放行）。用来判断
-    /// 事件通道被关闭是「启动期还没出画」还是「正常播放中」。
-    var carHasPicture: Bool { queue.sync { pushedPicture } }
 
     func setFPS(_ value: Double) {
         queue.async { [weak self] in self?.fps = value }
@@ -72,12 +69,12 @@ final class LocalCarPlayBridge {
                 self.keyFrameRequestWork?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self, self.clinkPlaying, !self.pushedPicture else { return }
-                    self.onLog?("帧桥：出画 2 秒仍没有关键帧，补发一次关键帧请求")
+                    self.onLog?("帧桥：出画 6 秒仍没有关键帧，补发一次关键帧请求")
                     self.keyFrameRequester?()
                 }
                 self.keyFrameRequestWork = work
-                self.onLog?("帧桥：CarLink 已进入出画状态，先等自然关键帧（2 秒后再补请求）")
-                self.queue.asyncAfter(deadline: .now() + 2, execute: work)
+                self.onLog?("帧桥：CarLink 已进入出画状态，先等自然关键帧（6 秒后再补请求）")
+                self.queue.asyncAfter(deadline: .now() + 6, execute: work)
             } else {
                 self.keyFrameRequestWork?.cancel()
                 self.keyFrameRequestWork = nil
