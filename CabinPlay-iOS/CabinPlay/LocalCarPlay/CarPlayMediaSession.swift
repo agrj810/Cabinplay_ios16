@@ -56,6 +56,14 @@ final class CarPlayMediaSession {
                           let bits = stream["audioFormat"] as? NSNumber else { throw ProtocolError.malformed(CWL("音频 SETUP 字段")) }
                     let format = try ReceiverAudioFormat(bits: bits.uint64Value)
                     let audioType = (stream["audioType"] as? String ?? "").lowercased()
+                    if [100, 101].contains(type.intValue) {
+                        onLog?(CWL("媒体流 {1} 字段：audioType={2}，input={3}，dataPort={4}，audioFormat={5}", [
+                            String(describing: type), audioType.isEmpty ? "(空)" : audioType,
+                            String(describing: (stream["input"] as? Bool) ?? false),
+                            String(describing: (stream["dataPort"] as? NSNumber)?.intValue ?? 0),
+                            String(describing: (stream["audioFormat"] as? NSNumber)?.stringValue ?? CWL("无"))
+                        ]))
+                    }
                     let requestsMicrophone = type.intValue == 100 && ["telephony", "speechrecognition", "default"].contains(audioType)
                         && ((stream["input"] as? Bool) == true || (stream["dataPort"] as? NSNumber)?.intValue ?? 0 > 0)
                     let microphonePort = requestsMicrophone ? (stream["dataPort"] as? NSNumber).flatMap { UInt16(exactly: $0.intValue) }.flatMap { $0 > 0 ? $0 : nil } : nil

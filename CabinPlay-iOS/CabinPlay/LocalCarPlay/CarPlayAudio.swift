@@ -123,6 +123,9 @@ final class CarPlayAudio {
     private var micReleased = false
     /// 100 流的 audio 键只记一次：首包记，停流放。
     private var audioCallRegistered = false
+    /// 100 流真正喂进音频桥的包数：用来区分「iPhone 没发」和「发了但没送到车机」。
+    private var voicePacketsBridged = 0
+    private var decodedFrames = 0
     #if os(iOS)
     private static var hasSpeakerOverride = false
     #endif
@@ -186,16 +189,20 @@ final class CarPlayAudio {
                 onEncodedAudio(packet.samples, stamp, format)
                 // 100（通话/朗读）本来就是 AAC：桥收了就直接以车机为准，
                 // 不再让本机扬声器重复播一遍（通话时 iPhone 就在车里）。
-                if streamType == 100 { navigationBridged = true }
+                if streamType == 100 { navigationBridged = true; voicePacketsBridged += 1 }
             }
             guard let buffer = try decoder.decode(packet.samples) else { return }
+            decodedFrames += 1
             if let onEncodedAudio, !format.isAAC, (streamType == 101 || streamType == 100) {
                 forwardNavigation(buffer, stamp: stamp)
+                if streamType == 100, bridgeEncoder != nil { voicePacketsBridged += 1 }
             }
             // 车机自己在放这条声音：解码保持编解码器状态，但不起本机引擎。
             // 102（媒体流）一律让位；101（语音/提示）只有在包真的喂进了车机
             // 核心之后才让位——桥断掉时它还能在本机出声。
-            let bridgedWins = (streamType == 100 && navigationBridged)
+            // 100 有桥就一律走车机：本机引擎会在 Siri 朗读时抢 AVAudioSession，
+            // 日志里每段朗读都出现「音频被系统中断（来电/抢占）」就是它。
+            let bridgedWins = (streamType == 100 && onEncodedAudio != nil)
                 || (Self.carPlaysAudio && (streamType == 102 || ((streamType == 101 || streamType == 100) && navigationBridged)))
             if bridgedWins, onBrowserAudio == nil { return }
             if let onBrowserAudio {
@@ -415,7 +422,9 @@ final class CarPlayAudio {
         }
         Self.releaseCall("mic:\(connectionID)", reason: "100 流停止")
         if streamType == 100 {
-            onLog?(CWL("通话账：100 流停止，已放 audio/mic 键（在册 {1}）", [Self.callUserSummary()]))
+            onLog?(CWL("音频流 100 接收实例已停：收到 {1} 个包，桥接 {2} 个包，解码 {3} 帧（在册 {4}）", [
+                String(describing: packets), String(describing: voicePacketsBridged),
+                String(describing: decodedFrames), Self.callUserSummary()]))
         }
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
@@ -604,6 +613,7 @@ final class CarPlayAudio {
         onLog?(CWL("通话账：mic 入册（{1}，在册 {2}）", [reason, Self.callUserSummary()]))
         lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
         startVoiceWatchdog()
+        onLog?(CWL("麦克风采集启动已排队"))
         DispatchQueue.main.async { microphone.start() }
     }
 
@@ -862,9 +872,22 @@ private final class NativeMicrophone {
         connection = NWConnection(host: NWEndpoint.Host(address), port: NWEndpoint.Port(rawValue: port)!, using: .udp)
     }
     func start() {
-        guard active, !installedTap, !starting else { return }
+        guard active, !installedTap, !starting else {
+            onLog?(CWL("麦克风启动被跳过：active={1}，已装 tap={2}，正在启动={3}", [String(describing: active), String(describing: installedTap), String(describing: starting)]))
+            return
+        }
         starting = true
         #if os(iOS)
+        // 权限早就给过时同步进 beginCapture：之前一律走异步回调，SMS
+        // 朗读这种只开几秒的 100 流会在「等回调」里整段错过，日志里
+        // 只有 mic 入册、没有「麦克风已启动」。
+        let permission = AVAudioSession.sharedInstance().recordPermission
+        if permission == .granted {
+            starting = false
+            onLog?(CWL("麦克风采集启动（权限已给过，直接开始）"))
+            beginCapture()
+            return
+        }
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self else { return }
