@@ -168,7 +168,12 @@ final class CarPlayAudio {
                 if !audioCallRegistered {
                     audioCallRegistered = true
                     Self.acquireCall("audio:\(connectionID)", reason: "100 流开始送音频")
+                    onLog?(CWL("通话账：audio 入册（在册 {1}）", [Self.callUserSummary()]))
                 }
+                // 100 流一进来就把上行接起来：不再等本机起播（桥接路径根本不
+                // 会走到起播块），否则 iPhone 只发一个 priming 包就停，Siri/
+                // 短信朗读既没声音、也容易把整场会话拖断。
+                beginVoiceUplinkIfNeeded(reason: "100 流首包")
                 resumeDuplexIfNeeded()
             }
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
@@ -190,7 +195,9 @@ final class CarPlayAudio {
             // 车机自己在放这条声音：解码保持编解码器状态，但不起本机引擎。
             // 102（媒体流）一律让位；101（语音/提示）只有在包真的喂进了车机
             // 核心之后才让位——桥断掉时它还能在本机出声。
-            if Self.carPlaysAudio, (streamType == 102 || ((streamType == 101 || streamType == 100) && navigationBridged)), onBrowserAudio == nil { return }
+            let bridgedWins = (streamType == 100 && navigationBridged)
+                || (Self.carPlaysAudio && (streamType == 102 || ((streamType == 101 || streamType == 100) && navigationBridged)))
+            if bridgedWins, onBrowserAudio == nil { return }
             if let onBrowserAudio {
                 onBrowserAudio(buffer, stamp)
                 return
@@ -247,10 +254,11 @@ final class CarPlayAudio {
                     throw error
                 }
                 playing = true; Self.playingStreams += 1
-                if microphone != nil {
+                if microphone != nil, !duplexRegistered {
                     duplexRegistered = true
                     lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
                     Self.acquireCall("mic:\(connectionID)", reason: "麦克风起采")
+                    onLog?(CWL("通话账：mic 入册（在册 {1}）", [Self.callUserSummary()]))
                     startVoiceWatchdog()
                 }
                 if let microphone {
@@ -406,6 +414,9 @@ final class CarPlayAudio {
             Self.releaseCall("audio:\(connectionID)", reason: "100 流停止")
         }
         Self.releaseCall("mic:\(connectionID)", reason: "100 流停止")
+        if streamType == 100 {
+            onLog?(CWL("通话账：100 流停止，已放 audio/mic 键（在册 {1}）", [Self.callUserSummary()]))
+        }
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         bridgePCM.removeAll(); bridgeEncoder = nil; bridgeFormat = nil; navigationBridged = false
@@ -504,7 +515,7 @@ final class CarPlayAudio {
         routeLogSink?(CWL("{1}：音乐暂停（在册 {2}）", [reason, String(describing: callUserSummary())]))
     }
 
-    private static func callUserSummary() -> String {
+    static func callUserSummary() -> String {
         telephonyLock.lock(); defer { telephonyLock.unlock() }
         return callUsers.sorted().joined(separator: ",")
     }
@@ -576,6 +587,24 @@ final class CarPlayAudio {
                 DispatchQueue.main.async { microphone.suspendCapture() }
             }
         }
+    }
+
+    /// 100 流首包就把上行接起来：走桥接时不会起本机播放器，起播块永远
+    /// 到不了，所以必须在这里单独起一次。duplexRegistered 保证只起一次。
+    private func beginVoiceUplinkIfNeeded(reason: String) {
+        guard streamType == 100, duplexRegistered == false, let microphone else { return }
+        duplexRegistered = true
+        micReleased = false
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+        try? session.setActive(true)
+        #endif
+        Self.acquireCall("mic:\(connectionID)", reason: reason)
+        onLog?(CWL("通话账：mic 入册（{1}，在册 {2}）", [reason, Self.callUserSummary()]))
+        lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
+        startVoiceWatchdog()
+        DispatchQueue.main.async { microphone.start() }
     }
 
     /// 100 流再来包时把麦克风接回去（同一个流不会重建，setUp 只做一次）。
