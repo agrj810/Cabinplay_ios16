@@ -187,15 +187,35 @@ final class NativeReceiver {
     }
     private func sendKeyFrameRequest() {
         guard keyframeWantedSince != nil else { return }
-        guard let media = sessions.values.first(where: { $0.media?.hasEventChannel == true })?.media else { return }
+        guard let media = sessions.values.first(where: { $0.media?.hasEventChannel == true })?.media else {
+            scheduleKeyFrameRetry()
+            return
+        }
+        // 视频流还没建就先等着：此时发 forceKeyFrame 会被 iPhone 当成
+        // 非法命令，事件通道直接关掉（10:00 那轮 35 秒空等的实锤）。
+        guard media.hasVideoStream else {
+            if keyframeAttempts == 0 {
+                log(CWL("关键帧请求暂缓：视频流还没建立，建流后再发"))
+            }
+            scheduleKeyFrameRetry()
+            return
+        }
         keyframeAttempts += 1
         keyframeLastSent = .now()
-        guard media.requestKeyFrame() else { return }
+        guard media.requestKeyFrame() else {
+            keyframeAttempts -= 1
+            scheduleKeyFrameRetry()
+            return
+        }
         if keyframeAttempts == 1 { log(CWL("已请求关键帧（{1}）", [String(describing: keyframeReason)])) }
         guard keyframeAttempts < 8 else {
             log(CWL("iPhone 未响应关键帧请求（已重试 {1} 次），等待自然关键帧", [String(describing: keyframeAttempts)]))
             keyframeWantedSince = nil; return
         }
+        scheduleKeyFrameRetry()
+    }
+    /// 1 秒后再试；会话换代/关键帧已到就自动停。
+    private func scheduleKeyFrameRetry() {
         let run = generation
         queue.asyncAfter(deadline: .now() + 1) { [weak self] in
             guard let self, self.generation == run, self.keyframeWantedSince != nil else { return }

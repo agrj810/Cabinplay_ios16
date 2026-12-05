@@ -270,9 +270,21 @@ final class CarPlayMediaSession {
         lastClaimAt = nil
         claimAudioResource(reason: "事件通道已连上，补发待发认领")
     }
+    /// 视频流是否真的建起来了。SETUP 回报成功、甚至控制/事件通道都通了，
+    /// 也不代表 110 流已经建立——2026-12-05 10:00 那轮就是在只有事件
+    /// 通道、没有视频流时发了 forceKeyFrame，事件通道随即被关闭，整整
+    /// 35 秒等不到视频 SETUP，最后靠熔断换身份才恢复。
+    var hasVideoStream: Bool { videoListener != nil || video != nil }
+
     /// Asks the iPhone to encode an IDR/IRAP picture now. CarPlay only sends one keyframe at stream
     /// start, so every decoder recovery and every late browser viewer depends on this command.
-    func requestKeyFrame() -> Bool { sendCommand(["type": "forceKeyFrame"], label: CWL("关键帧请求")) }
+    func requestKeyFrame() -> Bool {
+        guard hasVideoStream else {
+            onLog?(CWL("关键帧请求暂缓：视频流还没建立（不在空会话上发 forceKeyFrame）"))
+            return false
+        }
+        return sendCommand(["type": "forceKeyFrame"], label: CWL("关键帧请求"))
+    }
     /// Car-initiated command on the encrypted event channel (same framing as HID reports).
     private func sendCommand(_ command: [String: Any], label: String) -> Bool {
         guard let event, let eventCipher else { return false }
