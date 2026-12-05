@@ -65,6 +65,9 @@ final class UCarNetworkJoiner {
     /// 直接采信当前地址（SSID 读不到时这是唯一的「已入网」证据）。
     private var applyClaimedAssociated = false
     private var didJoin = false
+    /// SSID 已是目标网络、但 en0 地址还是入网前那个：给 DHCP 6 秒换地址，
+    /// 避免拿旧网络地址去连车机（真机见过 SSID 先对、地址后到的窗口）。
+    private var ssidMatchSince: Date?
     private var completion: ((Result?) -> Void)?
     private var finished = false
 
@@ -139,6 +142,7 @@ final class UCarNetworkJoiner {
         lastApplyAt = nil
         applyFailed = false
         reapplyCount = 0
+        ssidMatchSince = nil
         self.completion = completion
 
         pendingSSID = ssid
@@ -209,7 +213,9 @@ final class UCarNetworkJoiner {
             } else {
                 self.onLog?("UCar 入网：系统已接受加入「\(ssid)」，等本机地址变化确认入网（实况每 1.5 秒一行）")
             }
-            if restartPolling {
+            // join() 已经起了轮询；这里再 startPolling 会把 90 秒 deadline
+            // 重置、并叠出第二个 timer。只有定时器真的不在了才补起。
+            if restartPolling, self.pollTimer == nil {
                 self.startPolling()
             }
         }
@@ -245,14 +251,36 @@ final class UCarNetworkJoiner {
         // 成功判据二：SSID 已是目标网络（地址可能与基线同段，靠 SSID 认）。
         if let ssid = pendingSSID, !ssid.isEmpty, ssidNow == ssid,
            let local = addresses.first(where: { Self.isPrivateIPv4($0) }) {
-            joined(localIP: local, via: "当前 Wi-Fi 已是目标网络「\(ssid)」")
-            return
+            if !baselineAddresses.contains(local) {
+                joined(localIP: local, via: "当前 Wi-Fi 已是目标网络「\(ssid)」")
+                return
+            }
+            // SSID 先对、地址还是入网前那个：等 DHCP 落新地址再启动，
+            // 最多 6 秒；真同网重连（地址确实没变）超时后也采信。
+            if ssidMatchSince == nil {
+                ssidMatchSince = Date()
+                onLog?("UCar 入网：SSID 已是目标网络「\(ssid)」，但本机地址 \(local) 还是入网前那个——等 DHCP 换地址再启动（最多 6 秒，避免拿旧网络地址去连车机）")
+            } else if Date().timeIntervalSince(ssidMatchSince!) >= 6 {
+                joined(localIP: local, via: "SSID 已是目标网络「\(ssid)」（地址与入网前相同，按同网重连采信）")
+                return
+            }
+        } else {
+            ssidMatchSince = nil
         }
         // 成功判据三：系统在 apply 时明说已关联（SSID 又读不到时的兜底）。
-        if applyClaimedAssociated,
+        if applyClaimedAssociated, ssidNow != pendingSSID,
            let local = addresses.first(where: { Self.isPrivateIPv4($0) }) {
-            joined(localIP: local, via: "系统称已关联目标网络（alreadyAssociated）")
-            return
+            if !baselineAddresses.contains(local) {
+                joined(localIP: local, via: "系统称已关联目标网络（alreadyAssociated）")
+                return
+            }
+            if ssidMatchSince == nil {
+                ssidMatchSince = Date()
+                onLog?("UCar 入网：系统称已关联目标网络，但本机地址 \(local) 还是入网前那个——等 DHCP 换地址再启动（最多 6 秒）")
+            } else if Date().timeIntervalSince(ssidMatchSince!) >= 6 {
+                joined(localIP: local, via: "系统称已关联目标网络（地址未变，按同网重连采信）")
+                return
+            }
         }
         // 成功判据四：ServerInfo 直接给了车机地址、且本机已与它同 /24。
         if let bleCarIP = pendingBleCarIP,

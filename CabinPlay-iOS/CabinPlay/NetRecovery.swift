@@ -18,6 +18,9 @@ final class NetworkChangeMonitor {
     private let queue = DispatchQueue(label: "cabinplay.network.monitor")
     private var lastSignature: String?
     private var onChange: ((String) -> Void)?
+    /// 2 秒兜底轮询：NWPathMonitor 在「Wi-Fi 掉线但蜂窝仍可用」时不一定
+    /// 立刻回调，只靠它会让掉线后一直没人管。签名只看 en0，轮询很便宜。
+    private var pollTimer: Timer?
 
     /// 只认 Wi-Fi（en0）地址做签名：蜂窝/VPN/第二个接口一出现就被当成
     /// 「换网」，还会把 10.x 这类地址当本机地址传下去（2026-11-27 14:25
@@ -31,18 +34,27 @@ final class NetworkChangeMonitor {
         guard self.onChange == nil else { return }
         self.onChange = onChange
         lastSignature = Self.signature()
-        monitor.pathUpdateHandler = { [weak self] path in
-            guard let self else { return }
-            let signature = Self.signature()
-            guard path.status == .satisfied, signature != self.lastSignature else { return }
-            self.lastSignature = signature
-            self.onChange?(signature)
+        monitor.pathUpdateHandler = { [weak self] _ in
+            DispatchQueue.main.async { self?.check() }
         }
         monitor.start(queue: queue)
+        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.check() }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
+    /// 主线程统一比较签名，避免 pathUpdateHandler（后台队列）与轮询互相踩。
+    private func check() {
+        let signature = Self.signature()
+        guard signature != lastSignature else { return }
+        lastSignature = signature
+        onChange?(signature)
     }
 
     func stop() {
         monitor.cancel()
+        pollTimer?.invalidate()
+        pollTimer = nil
         onChange = nil
     }
 

@@ -29,6 +29,12 @@ final class LocalCarPlayBridge {
     private var configPushFailures = 0
     private var framePushFailures = 0
     private var ausSinceConfigAttempt = 0
+    /// 车机屏上还挂着占位等待画面时，先只吸收参数集、不推非关键帧：
+    /// 首批 AU 里常有只有 SPS/PPS 的 32 字节包，推过去车机解码器会先黑
+    /// 一下再等 IDR。第一个关键帧到达前一律不推，让等待画面一直挂到真
+    /// 正能出图的那一帧。
+    private var pushedPicture = false
+    private var preRollSkipped = 0
     private var keyFrameRequester: (() -> Void)?
 
     func setFPS(_ value: Double) {
@@ -47,6 +53,8 @@ final class LocalCarPlayBridge {
                 self.clinkPlaying = true
                 self.configPushed = false
                 self.ausSinceConfigAttempt = 0
+                self.pushedPicture = false
+                self.preRollSkipped = 0
                 if let record = self.configRecord {
                     self.pushConfigNow(record)
                 } else {
@@ -56,6 +64,8 @@ final class LocalCarPlayBridge {
                 requestKeyFrame()
             } else {
                 self.clinkPlaying = false
+                self.pushedPicture = false
+                self.preRollSkipped = 0
                 self.pushedFrames = 0
                 self.clockStart = nil
                 self.audioFormatKey = nil
@@ -122,11 +132,22 @@ final class LocalCarPlayBridge {
             }
             guard configPushed else { return }
         }
+        // 首个关键帧之前不推：这批 AU 可能只有参数集/非 IDR 帧，推过去
+        // 车机会从等待画面切到黑屏等 IDR。跳过期最多约 1.5 秒，超过就
+        // 照常推，避免源头迟迟不给关键帧时永远不出画。
+        if !pushedPicture, !keyFrame, preRollSkipped < 45 {
+            preRollSkipped += 1
+            if preRollSkipped == 1 {
+                onLog?("帧桥：首个关键帧未到，先不推非关键帧（车机继续显示等待画面，最多等约 1.5 秒）")
+            }
+            return
+        }
         if clockStart == nil { clockStart = DispatchTime.now() }
         let ptsMicros = Int64(DispatchTime.now().uptimeNanoseconds
                               - (clockStart?.uptimeNanoseconds ?? 0)) / 1000
         if CarLinkCore.shared.pushFrame(data, ptsMicros: ptsMicros, keyFrame: keyFrame) {
             pushedFrames += 1
+            if keyFrame { pushedPicture = true }
             if pushedFrames == 1 {
                 onLog?("帧桥：已向车机推送本机 CarPlay 首帧（\(data.count) 字节\(keyFrame ? "，关键帧" : "")）")
             } else if pushedFrames % 300 == 0 {

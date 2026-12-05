@@ -75,6 +75,9 @@ struct ContentView: View {
     @State private var pinlessReachedPlaying = false
     @State private var carLinkRunning = false
     @State private var netMonitor: NetworkChangeMonitor?
+    /// 网络掉线后的自动重连：去抖 3 秒（地址自己回来就不动），最多 3 次。
+    @State private var networkRecoveryWork: DispatchWorkItem?
+    @State private var networkRecoveryAttempts = 0
     /// 启动总超时：从点「连接车机」起算，超过这个时长还没出画就整轮放弃，
     /// 不再让用户对着「连接中」无限等（每轮内部重试仍受 30 秒预算约束）。
     @State private var startupWatchdog: DispatchWorkItem?
@@ -759,8 +762,17 @@ struct ContentView: View {
             return .failed("车机地址「\(carIP)」不是合法 IPv4")
         }
         let currentAddresses = ReceiverConfiguration.localIPv4Addresses()
-        guard UCarNetworkJoiner.isValidIPv4(localIP), currentAddresses.contains(localIP) else {
-            return .localAddressInvalid("本机地址「\(localIP.isEmpty ? "(空)" : localIP)」不是当前网卡上的真实地址（当前：\(currentAddresses.joined(separator: "、"))）")
+        var effectiveLocal = localIP
+        if !UCarNetworkJoiner.isValidIPv4(localIP) || !currentAddresses.contains(localIP) {
+            if let current = ReceiverConfiguration.wifiIPv4Address(), currentAddresses.contains(current) {
+                appendLog("CarLink 启动：流程记录的地址「\(localIP.isEmpty ? "(空)" : localIP)」已不在网卡上，改用当前 Wi-Fi 地址 \(current) 重试")
+                flowLocalIP = current
+                effectiveLocal = current
+            } else {
+                appendLog("CarLink 启动中止：本机 Wi-Fi 当前没有地址（网卡上只有 \(currentAddresses.joined(separator: "、"))），先自动重连车机网络")
+                scheduleNetworkRecovery(reason: "CarLink 启动时 Wi-Fi 无地址")
+                return .localAddressInvalid("本机 Wi-Fi 当前没有地址，正在自动重连车机网络")
+            }
         }
         flowCarIP = carIP
         // 配对码只用蓝牙卡那一个输入框的值；令牌免码轮次字段为空就传空串，
@@ -780,13 +792,13 @@ struct ContentView: View {
         } else if ClinkTrust.hasStable(unitKey: unitKey) {
             appendLog("CarLink 已存配对：车机 \(unitKey ?? "?") 的身份密钥没铺成（文件读写失败），这轮可能仍会要配对码")
         }
-        let started = CarLinkCore.shared.start(headUnit: carIP, local: localIP,
+        let started = CarLinkCore.shared.start(headUnit: carIP, local: effectiveLocal,
                                     pin: clinkPin, stateDir: clinkStateDirectory,
                                     width: UInt32(targetSize.0), height: UInt32(targetSize.1),
                                     deviceID: BleProbe.persistentPhoneId(),
                                     model: BleProbe.deviceMarketName())
         appendLog(started
-            ? "CarLink 已启动：车机 \(carIP)，本机 \(localIP)，配对码 \(clinkPin.isEmpty ? "走已存配对（免码）" : "用蓝牙卡输的码")"
+            ? "CarLink 已启动：车机 \(carIP)，本机 \(effectiveLocal)，配对码 \(clinkPin.isEmpty ? "走已存配对（免码）" : "用蓝牙卡输的码")"
             : "CarLink 启动失败")
         return started ? .started : .failed("clink 启动即失败")
     }
@@ -811,6 +823,87 @@ struct ContentView: View {
         beginClinkAttempts(candidates: tried, localIP: flowLocalIP)
     }
 
+    /// 掉线去抖：3 秒后地址仍为空才真正重连；期间地址自己回来就放弃这次。
+    private func scheduleNetworkRecovery(reason: String) {
+        guard carLinkRunning || clinkFlow.isActive else { return }
+        guard networkRecoveryAttempts < 3 else {
+            appendLog("UCar 入网：自动重连已试 3 次仍没恢复，停手等手动处理（换个 Wi-Fi 或点一次「连接车机」）")
+            return
+        }
+        guard LocalCarPlaySession.carCredentialsFresh else {
+            appendLog("UCar 入网：本轮车机网络凭据已不在（会话结束过），不做自动重连；请手动连车机 Wi-Fi 后再连")
+            return
+        }
+        networkRecoveryWork?.cancel()
+        let work = DispatchWorkItem { [self] in
+            guard carLinkRunning || clinkFlow.isActive else { return }
+            guard ReceiverConfiguration.wifiIPv4Address() == nil else {
+                appendLog("UCar 入网：3 秒内 Wi-Fi 地址自己回来了，取消这次自动重连")
+                return
+            }
+            recoverCarNetwork(reason: reason)
+        }
+        networkRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    }
+
+    /// 用本轮 ServerInfo 带回的凭据重新加入车机热点，成功后按新地址
+    /// 重开本机 CarPlay 会话与 CarLink 候选试序。失败按 3 次上限退避重试。
+    private func recoverCarNetwork(reason: String) {
+        guard joinPhase != .joining else {
+            appendLog("UCar 入网：已有一次入网在进行，\(reason) 触发的自动重连接在它后面，不重复启")
+            return
+        }
+        guard LocalCarPlaySession.carCredentialsFresh else {
+            appendLog("UCar 入网：\(reason)，但本轮凭据已作废，无法自动重连")
+            return
+        }
+        let ssid = LocalCarPlaySession.savedSSID
+        guard !ssid.isEmpty else {
+            appendLog("UCar 入网：\(reason)，但没记住车机网络名，无法自动重连")
+            return
+        }
+        guard networkRecoveryAttempts < 3 else { return }
+        networkRecoveryAttempts += 1
+        let attempt = networkRecoveryAttempts
+        appendLog("UCar 入网：\(reason)，用本轮凭据自动重连车机网络「\(ssid)」（第 \(attempt)/3 次）")
+        joinPhase = .joining
+        carLinkDetail = "网络掉线：正在自动重连车机网络"
+        joinGeneration += 1
+        let generation = joinGeneration
+        let psk = LocalCarPlaySession.savedPassword
+        let carHint = flowCarIP.isEmpty ? nil : flowCarIP
+        joiner.join(ssid: ssid, psk: psk, bleCarIP: carHint) { result in
+            guard generation == joinGeneration else {
+                appendLog("UCar 入网：这次自动重连结果已过期（流程被新一轮接管），丢弃")
+                return
+            }
+            guard let result else {
+                joinPhase = .failed("网络重连失败")
+                appendLog("UCar 入网：自动重连第 \(attempt)/3 次失败")
+                if attempt < 3, carLinkRunning || clinkFlow.isActive {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [self] in
+                        guard carLinkRunning || clinkFlow.isActive,
+                              ReceiverConfiguration.wifiIPv4Address() == nil else { return }
+                        recoverCarNetwork(reason: "重连失败重试")
+                    }
+                }
+                return
+            }
+            joinPhase = .idle
+            networkRecoveryAttempts = 0
+            flowLocalIP = result.localIP
+            appendLog("UCar 入网：自动重连成功，本机地址 \(result.localIP)，按新地址重开 CarPlay 与 CarLink")
+            CarLinkCore.shared.stop()
+            carLinkRunning = false
+            carLinkState = .idle
+            stopLocalSession(reason: "网络自动重连：按新地址重开")
+            startLocalSession()
+            armLocalCallbackRetry()
+            beginClinkAttempts(candidates: result.candidates, localIP: result.localIP)
+        }
+    }
+
     /// 会话期网络监控：车机热点重启/换网后 clink 会对着旧地址发呆，
     /// 这里发现地址变了就停掉 clink，用新地址重走候选试序（各带看门狗）。
     private func startNetworkMonitorIfNeeded() {
@@ -823,9 +916,12 @@ struct ContentView: View {
                 // 只认 Wi-Fi（en0）：蜂窝/VPN 接口出现不算换网，更不能拿它当本机地址。
                 guard let local = ReceiverConfiguration.wifiIPv4Address(),
                       UCarNetworkJoiner.isValidIPv4(local) else {
-                    appendLog("网络变化：Wi-Fi 当前没有地址（掉线或正在重连），先不动正在跑的会话")
+                    appendLog("网络变化：Wi-Fi 当前没有地址（掉线或正在重连），3 秒内没回来就用本轮凭据自动重连车机网络")
+                    scheduleNetworkRecovery(reason: "Wi-Fi 掉线")
                     return
                 }
+                networkRecoveryWork?.cancel()
+                networkRecoveryAttempts = 0
                 guard local != flowLocalIP else {
                     appendLog("网络变化：Wi-Fi 地址没变（\(local)），忽略这次接口变化")
                     return
@@ -834,9 +930,13 @@ struct ContentView: View {
                 func prefix(_ ip: String) -> String {
                     ip.split(separator: ".").dropLast().joined(separator: ".")
                 }
-                guard UCarNetworkJoiner.isValidIPv4(flowCarIP),
-                      prefix(local) == prefix(flowCarIP) else {
-                    appendLog("网络变化：Wi-Fi 地址 \(local) 与车机 \(flowCarIP) 不在同一网段，不重连")
+                guard !flowCarIP.isEmpty, UCarNetworkJoiner.isValidIPv4(flowCarIP) else {
+                    appendLog("网络变化：拿到新地址 \(local)，但还没记下车机地址（可能在入网中），先不动")
+                    return
+                }
+                guard prefix(local) == prefix(flowCarIP) else {
+                    appendLog("网络变化：Wi-Fi 地址 \(local) 与车机 \(flowCarIP) 不在同一网段，按新网络重新入网再连")
+                    recoverCarNetwork(reason: "Wi-Fi 换到 \(local)")
                     return
                 }
                 // 去抖：地址站稳 2 秒再做，避免 DHCP 过渡期的半成品地址触发重启。
