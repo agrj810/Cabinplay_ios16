@@ -87,6 +87,9 @@ final class LocalCarPlaySession: ObservableObject {
     let bridge = LocalCarPlayBridge()
 
     private let receiver = NativeReceiver()
+    private var intentionalStop = false
+    private var eventRecoveryAttempts = 0
+    private var eventRecoveryWork: DispatchWorkItem?
     private let sameDevice = SameDeviceProbe()
     /// CarWithin 式保活：静音音频循环播放撑住 `audio` 后台模式，让会话
     /// 在回桌面/锁屏后不被系统挂起（实现文件与 CarWithin 原版逐字一致，
@@ -406,6 +409,7 @@ final class LocalCarPlaySession: ObservableObject {
     /// 地址自动重开对齐，不会长期用错地址跑。
     func start(width: Int, height: Int, fps: Int, addressOverride: String? = nil) {
         guard !isRunning else { return }
+        intentionalStop = false
         // 互斥：CarLife 在跑时不再起第二路（同一个本机 CarPlay 会话 + 7001 端口）。
         if OutputCoordinator.carLifeActive, !OutputCoordinator.startingCarLife {
             phase = .failed("CarLife 正在运行")
@@ -574,6 +578,9 @@ final class LocalCarPlaySession: ObservableObject {
 
     /// 所有停止路径统一走这里并打明原因，别再出现无原因的「已停止」。
     func stop(reason: String = "用户手动停止") {
+        intentionalStop = true
+        eventRecoveryWork?.cancel()
+        eventRecoveryWork = nil
         // 预轮换标记的冗余写点：标记在连上时已经落下（onControl
         // Connected），这里对真正连上过的会话再落一次兜底。
         if connectedThisSession {
@@ -595,6 +602,28 @@ final class LocalCarPlaySession: ObservableObject {
         firstDisplayedAt = nil
         previewSets = nil
         onLog?("本机 CarPlay：已停止（原因：\(reason)）")
+    }
+
+    /// 出画前事件通道被 iPhone 关闭（forceKeyFrame 早发/会话状态机没稳）
+    /// 时，自动把本机 CarPlay 会话重开一次——等价于用户手动关/开
+    /// CarPlay。10:19 那轮就是这样卡了 19 秒、车机一直停在等待画面。
+    private func scheduleEventChannelRecovery() {
+        guard eventRecoveryAttempts < 2 else {
+            onLog?("本机 CarPlay：事件通道反复被关闭，已自动重开 \(eventRecoveryAttempts) 次仍失败，不再重试")
+            return
+        }
+        eventRecoveryAttempts += 1
+        let params = startParams ?? (1280, 720, 30)
+        let attempt = eventRecoveryAttempts
+        onLog?("本机 CarPlay：出画前事件通道被关闭，1 秒后自动重开本机会话（第 \(attempt)/2 次）")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning, !self.intentionalStop else { return }
+            self.stop(reason: "事件通道被关闭，自动重开（第 \(attempt)/2 次）")
+            self.intentionalStop = false
+            self.start(width: params.width, height: params.height, fps: params.fps)
+        }
+        eventRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     /// 启动期间 Wi-Fi 地址变了（切网/热点重连）就用新地址自动重开一次会话。
@@ -653,6 +682,14 @@ final class LocalCarPlaySession: ObservableObject {
         receiver.onFailure = { [weak self] in
             guard let self, self.isRunning else { return }
             self.phase = .failed("接收端失败，原因看日志")
+        }
+        receiver.onEventChannelClosed = { [weak self] in
+            guard let self, self.isRunning, !self.intentionalStop else { return }
+            // 正常播放中事件通道被关，画面还能靠已建好的视频流撑一会儿，
+            // 但触控/命令已经废了；这里只在「车机还没拿到画面」时自动
+            // 重开，避免听歌途中因为一次通道抖动把会话整个打断。
+            guard !self.bridge.carHasPicture else { return }
+            self.scheduleEventChannelRecovery()
         }
         receiver.onCarUIRequested = { [weak self] in
             self?.onLog?("本机 CarPlay：用户点了 CarPlay 主屏上的车按钮（requestUI）")

@@ -36,6 +36,9 @@ final class CarPlayMediaSession {
     /// 编码音频 tap 转出：（流类型，裸 AAC 访问单元，主机微秒时间戳，格式）。
     var onEncodedAudio: ((Int, Data, UInt64, ReceiverAudioFormat) -> Void)?
     var onVideo: ((Data, VideoCodec) -> Void)?
+    /// 事件通道被 iPhone 关闭（不是我们自己 stop）。启动期出画前被关
+    /// 就是 10:19 那轮「一直卡在正在连接车机」的现场，要自动重开。
+    var onEventChannelClosed: (() -> Void)?
     init(queue: DispatchQueue, secret: SymmetricKey, peerAddress: String, audioEnabled: Bool, hevc: Bool) {
         self.queue = queue; self.secret = secret; self.peerAddress = peerAddress
         self.audioEnabled = audioEnabled; self.hevc = hevc
@@ -178,7 +181,11 @@ final class CarPlayMediaSession {
                 try connection.send(cipher.encrypt(RTSPResponse().encoded(for: request)))
             }
         }
-        connection.onClose = { [weak self] in self?.event = nil; self?.eventCipher = nil; self?.onLog?(CWL("事件通道已关闭")) }
+        connection.onClose = { [weak self] in
+            self?.event = nil; self?.eventCipher = nil
+            self?.onLog?(CWL("事件通道已关闭"))
+            self?.onEventChannelClosed?()
+        }
         connection.start()
         flushNightMode()
         flushPendingClaim()

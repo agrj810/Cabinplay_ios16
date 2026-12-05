@@ -43,6 +43,8 @@ final class NativeReceiver {
     /// throttling). The clink bridge consumes from here.
     var onVideoAccessUnit: ((Data, VideoCodec) -> Void)?
     var onFailure: (() -> Void)?
+    /// 某条会话的事件通道被 iPhone 关闭；由 LocalCarPlaySession 决定是否重开。
+    var onEventChannelClosed: (() -> Void)?
 
     func start(configuration: ReceiverConfiguration, identity: AccessoryIdentity) {
         let listening = onListening
@@ -131,6 +133,8 @@ final class NativeReceiver {
     }
     func stop() { queue.async { [weak self] in self?.stopOnQueue() } }
     private var activeMedia: CarPlayMediaSession? { sessions.values.first(where: { $0.media != nil })?.media }
+    /// 给会话层判断「自动重开之后新事件通道是否已经起来了」用。
+    var hasEventChannel: Bool { queue.sync { activeMedia?.hasEventChannel == true } }
     /// All fingers currently held by `source` (normalized 0…1); an empty list releases them.
     func touches(source: String, _ points: [TouchPoint]) {
         queue.async { [weak self] in
@@ -303,6 +307,7 @@ final class NativeReceiver {
                 let media = CarPlayMediaSession(queue: queue, secret: secret, peerAddress: state.peerAddress,
                                                 audioEnabled: configuration.audioEnabled, hevc: configuration.videoCodec == .h265)
                 media.onLog = { [weak self] in self?.log($0) }
+                media.onEventChannelClosed = { [weak self] in self?.onEventChannelClosed?() }
                 media.onEncodedAudio = { [weak self] stream, samples, stamp, format in
                     self?.onEncodedAudio?(stream, samples, stamp, format)
                 }

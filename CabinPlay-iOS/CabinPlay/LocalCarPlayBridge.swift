@@ -36,6 +36,11 @@ final class LocalCarPlayBridge {
     private var pushedPicture = false
     private var preRollSkipped = 0
     private var keyFrameRequester: (() -> Void)?
+    private var keyFrameRequestWork: DispatchWorkItem?
+
+    /// 车机屏上是否已经有过真实画面（首帧门是否已放行）。用来判断
+    /// 事件通道被关闭是「启动期还没出画」还是「正常播放中」。
+    var carHasPicture: Bool { queue.sync { pushedPicture } }
 
     func setFPS(_ value: Double) {
         queue.async { [weak self] in self?.fps = value }
@@ -60,9 +65,22 @@ final class LocalCarPlayBridge {
                 } else {
                     self.onLog?("帧桥：CarLink 已出画，但本机 CarPlay 的参数集还没凑齐，等帧到齐再推配置")
                 }
-                self.onLog?("帧桥：CarLink 已进入出画状态，已请求本机 CarPlay 吐关键帧")
-                requestKeyFrame()
+                // 刚出画时不要立刻发 forceKeyFrame：10:19 那轮就是这句
+                // 发出去 0 毫秒后 iPhone 把事件通道关了，CarLink 一直帧 0，
+                // 只能手动关/开 CarPlay 才恢复。先等自然关键帧 2 秒，还
+                // 没有才补一次请求（此时视频通道已经稳下来）。
+                self.keyFrameRequestWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.clinkPlaying, !self.pushedPicture else { return }
+                    self.onLog?("帧桥：出画 2 秒仍没有关键帧，补发一次关键帧请求")
+                    self.keyFrameRequester?()
+                }
+                self.keyFrameRequestWork = work
+                self.onLog?("帧桥：CarLink 已进入出画状态，先等自然关键帧（2 秒后再补请求）")
+                self.queue.asyncAfter(deadline: .now() + 2, execute: work)
             } else {
+                self.keyFrameRequestWork?.cancel()
+                self.keyFrameRequestWork = nil
                 self.clinkPlaying = false
                 self.pushedPicture = false
                 self.preRollSkipped = 0
@@ -147,7 +165,11 @@ final class LocalCarPlayBridge {
                               - (clockStart?.uptimeNanoseconds ?? 0)) / 1000
         if CarLinkCore.shared.pushFrame(data, ptsMicros: ptsMicros, keyFrame: keyFrame) {
             pushedFrames += 1
-            if keyFrame { pushedPicture = true }
+            if keyFrame {
+                pushedPicture = true
+                keyFrameRequestWork?.cancel()
+                keyFrameRequestWork = nil
+            }
             if pushedFrames == 1 {
                 onLog?("帧桥：已向车机推送本机 CarPlay 首帧（\(data.count) 字节\(keyFrame ? "，关键帧" : "")）")
             } else if pushedFrames % 300 == 0 {

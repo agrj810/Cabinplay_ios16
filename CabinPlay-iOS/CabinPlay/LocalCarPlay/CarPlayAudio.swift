@@ -414,7 +414,8 @@ final class CarPlayAudio {
         if streamType == 102 {
             onLog?(CWL("音频流 102 接收实例已停，本实例累计收到 {1} 个包", [String(describing: packets)]))
         }
-        if duplexRegistered { duplexRegistered = false }
+        let hadDuplex = duplexRegistered
+        if hadDuplex { duplexRegistered = false }
         stopVoiceWatchdog()
         if audioCallRegistered {
             audioCallRegistered = false
@@ -427,6 +428,7 @@ final class CarPlayAudio {
                 String(describing: decodedFrames), Self.callUserSummary()]))
         }
         if let microphone { DispatchQueue.main.async { microphone.stop() } }; microphone = nil
+        if hadDuplex { Self.restorePlaybackIfNoDuplex(reason: CWL("语音流停止")) }
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         bridgePCM.removeAll(); bridgeEncoder = nil; bridgeFormat = nil; navigationBridged = false
         if playing {
@@ -587,7 +589,8 @@ final class CarPlayAudio {
     fileprivate func releaseDuplex() {
         queue.async { [weak self] in
             guard let self else { return }
-            if self.duplexRegistered { self.duplexRegistered = false }
+            let hadDuplex = self.duplexRegistered
+            if hadDuplex { self.duplexRegistered = false }
             self.stopVoiceWatchdog()
             self.audioCallRegistered = false
             Self.releaseCall("mic:\(self.connectionID)", reason: "麦克风释放")
@@ -595,6 +598,26 @@ final class CarPlayAudio {
                 self.micReleased = true
                 DispatchQueue.main.async { microphone.suspendCapture() }
             }
+            // 起麦时把共享会话切成了 playAndRecord + defaultToSpeaker，
+            // 释放后必须拨回 playback。否则短信朗读一结束，后面音乐就被
+            // iOS 留在手机扬声器上，只能再打个电话（finishTelephony 会把
+            // 类别拨回 playback）才回到车机。
+            if hadDuplex { Self.restorePlaybackIfNoDuplex(reason: CWL("麦克风释放")) }
+        }
+    }
+
+    /// 所有实例都不再占用麦克风时，把共享音频会话拨回纯播放。
+    private static func restorePlaybackIfNoDuplex(reason: String) {
+        renderQueue.async {
+            guard !musicInstances.allObjects.contains(where: { $0.duplexRegistered }) else { return }
+            let session = AVAudioSession.sharedInstance()
+            let keepAlive = BackgroundKeepAlive.holdsAudioSession
+            var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
+            if keepAlive { options.insert(.mixWithOthers) }
+            try? session.setCategory(.playback, mode: .default, options: options)
+            try? session.setActive(true)
+            _ = reevaluateRouteOverride(reason: reason)
+            routeLogSink?(CWL("{1}：音频会话已拨回播放，路由 {2}", [reason, AudioOutputPolicy.routeSummary]))
         }
     }
 
