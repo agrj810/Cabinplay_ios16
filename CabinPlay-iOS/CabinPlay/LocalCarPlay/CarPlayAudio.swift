@@ -95,6 +95,10 @@ final class CarPlayAudio {
     private var retryPlaybackAt = 0.0
     private let feedbackLock = NSLock()
     private var renderedSampleTime: UInt32?
+    /// 桥接路径没有本机播放器时，用收到的 RTP 时间戳合成反馈时钟。
+    /// 不给 feedback 里 sampleTime/timestamp，iPhone 发完第一个 priming
+    /// 包就不肯再发——短信朗读「只有 1 个包、显示在朗读但没声音」就是它。
+    private var bridgedSampleTime: UInt32?
     private var browserClock: (rtp: UInt32, host: UInt64)?
     private static let renderQueue = DispatchQueue(label: "TDSCarKit.audio", qos: .userInteractive)
     // Audio decoding never blocks the video/RTSP queue. All streams share this queue.
@@ -193,6 +197,7 @@ final class CarPlayAudio {
             }
             guard let buffer = try decoder.decode(packet.samples) else { return }
             decodedFrames += 1
+            bridgedSampleTime = packet.timestamp &+ UInt32(buffer.frameLength)
             if let onEncodedAudio, !format.isAAC, (streamType == 101 || streamType == 100) {
                 forwardNavigation(buffer, stamp: stamp)
                 if streamType == 100, bridgeEncoder != nil { voicePacketsBridged += 1 }
@@ -384,7 +389,7 @@ final class CarPlayAudio {
     func feedback(type: Int, ntp: UInt64) -> [String: Any] {
         // Never wait for AVAudioEngine or an iOS route transition on the RTSP/video queue.
         feedbackLock.lock()
-        let rendered = renderedSampleTime
+        let rendered = renderedSampleTime ?? bridgedSampleTime
         feedbackLock.unlock()
         var info: [String: Any] = ["type": type, "sampleRate": format.sampleRate]
         if let rendered {
@@ -431,6 +436,7 @@ final class CarPlayAudio {
         if hadDuplex { Self.restorePlaybackIfNoDuplex(reason: CWL("语音流停止")) }
         data.stop(); control.stop(); player?.stop(); engine?.stop(); queuedFrames = 0
         bridgePCM.removeAll(); bridgeEncoder = nil; bridgeFormat = nil; navigationBridged = false
+        bridgedSampleTime = nil; renderedSampleTime = nil
         if playing {
             playing = false; Self.playingStreams -= 1
             #if os(iOS)
