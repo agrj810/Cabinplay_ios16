@@ -125,6 +125,10 @@ final class CarPlayAudio {
     /// microphone，如果不加这道门，首包会先重接一次、起播块再 start 一次，
     /// 同一个 inputNode 装两个 tap -> AVAudioEngine 抛异常 -> 整段闪退。
     private var micReleased = false
+    /// 这一条 100 流的麦克风被系统路由占死（通话中 input 路由是 CarAudio，
+    /// 激活 playAndRecord 直接 Session activation failed）。放弃上行，
+    /// 但必须保住播放会话，不能让 App 被挂起、CarLink 心跳断掉。
+    private var micUnavailable = false
     /// 100 流的 audio 键只记一次：首包记，停流放。
     private var audioCallRegistered = false
     /// 100 流真正喂进音频桥的包数：用来区分「iPhone 没发」和「发了但没送到车机」。
@@ -635,6 +639,10 @@ final class CarPlayAudio {
         guard streamType == 100, duplexRegistered == false, let microphone else { return }
         duplexRegistered = true
         micReleased = false
+        micUnavailable = false
+        microphone.onSessionActivationFailure = { [weak self] in
+            self?.abandonVoiceUplinkForSystemRoute()
+        }
         Self.acquireCall("mic:\(connectionID)", reason: reason)
         onLog?(CWL("通话账：mic 入册（{1}，在册 {2}）", [reason, Self.callUserSummary()]))
         lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
@@ -657,9 +665,12 @@ final class CarPlayAudio {
 
     /// 100 流再来包时把麦克风接回去（同一个流不会重建，setUp 只做一次）。
     private func resumeDuplexIfNeeded() {
-        guard micReleased, streamType == 100, let microphone, !duplexRegistered else { return }
+        guard !micUnavailable, micReleased, streamType == 100, let microphone, !duplexRegistered else { return }
         micReleased = false
         duplexRegistered = true
+        microphone.onSessionActivationFailure = { [weak self] in
+            self?.abandonVoiceUplinkForSystemRoute()
+        }
         Self.acquireCall("mic:\(connectionID)", reason: "麦克风重接")
         lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
         startVoiceWatchdog()
@@ -674,6 +685,22 @@ final class CarPlayAudio {
             microphone.start()
         }
         onLog?(CWL("通话/语音流重新开始：麦克风已接回"))
+    }
+
+    /// 通话/朗读的 100 流把系统输入路由到了 CarAudio（本机没有车机麦克风），
+    /// AVAudioSession 激活 playAndRecord 会直接失败。继续每秒重试只会把
+    /// 音频会话反复打断，后台静音播放被停、App 被挂起——17:45 日志里
+    /// 通话 27 秒后 CarLink heartbeat_timeout、Wi-Fi 掉光就是这么来的。
+    /// 这里果断放弃本流麦克风，立刻把会话拨回 playback 保活；通话本身
+    /// 和 CarLink 不断，代价是对方暂时听不到（下一步再试本机麦克风路由）。
+    private func abandonVoiceUplinkForSystemRoute() {
+        guard duplexRegistered else { return }
+        duplexRegistered = false
+        micReleased = true
+        micUnavailable = true
+        onLog?(CWL("麦克风被系统路由占用（CarAudio），放弃本流上行；立刻恢复播放会话保活，避免 CarLink 心跳断连"))
+        Self.releaseCall("mic:\(connectionID)", reason: "系统音频路由占用")
+        Self.restorePlaybackIfNoDuplex(reason: CWL("麦克风被系统占用"))
     }
 
     private func startVoiceWatchdog() {
@@ -910,6 +937,9 @@ private final class NativeMicrophone {
     private var startAttempts = 0
     private var retryWork: DispatchWorkItem?
     var onLog: ((String) -> Void)?
+    /// 系统音频会话激活失败（通话中输入路由被 CarAudio 占住）时回调；
+    /// 上层据此放弃本流麦克风、恢复播放会话保活。
+    var onSessionActivationFailure: (() -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
         self.rate = format.sampleRate; self.format = format
         packetizer = MicrophonePacketizer(secret: secret, connectionID: connectionID)
@@ -959,13 +989,29 @@ private final class NativeMicrophone {
             // active 打成 false，同一通电话后面的 100 流重试全部被
             // 「active=false」跳过——对方就一直听不到。现在每次重试
             // 都重新拉一次会话，失败只退避重试，不放弃这个麦克风对象。
+            let session = AVAudioSession.sharedInstance()
             do {
-                let session = AVAudioSession.sharedInstance()
+                let inputs = session.availableInputs?.map { "\($0.portType.rawValue):\($0.portName)" } ?? []
+                onLog?(CWL("麦克风路由候选：{1}", [inputs.joined(separator: ",")]))
                 try session.setCategory(.playAndRecord, mode: .default,
                                         options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+                // 通话中系统把输入路由成 CarAudio（车机虚拟麦）。若系统
+                // 还列着本机麦克风，明确指定它，绕开空路由。
+                if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
+                    do {
+                        try session.setPreferredInput(builtIn)
+                        onLog?(CWL("麦克风已指定本机内置麦"))
+                    } catch {
+                        onLog?(CWL("麦克风指定本机内置麦失败：{1}", [String(describing: error.localizedDescription)]))
+                    }
+                }
                 try session.setActive(true)
             } catch {
-                onLog?(CWL("麦克风音频会话激活失败：{1}", [String(describing: error.localizedDescription)]))
+                onLog?(CWL("麦克风音频会话激活失败：{1}（路由候选 {2}）",
+                            [String(describing: error.localizedDescription),
+                             (session.availableInputs ?? []).map { $0.portType.rawValue }.joined(separator: ",")]))
+                onSessionActivationFailure?()
+                return
             }
             #endif
             let input = engine.inputNode.outputFormat(forBus: 0)
