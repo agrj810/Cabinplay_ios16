@@ -907,6 +907,8 @@ private final class NativeMicrophone {
     private var starting = false
     private var pending = Data()
     private var failures = 0
+    private var startAttempts = 0
+    private var retryWork: DispatchWorkItem?
     var onLog: ((String) -> Void)?
     init(secret: SymmetricKey, connectionID: UInt64, address: String, port: UInt16, format: ReceiverAudioFormat) {
         self.rate = format.sampleRate; self.format = format
@@ -919,6 +921,8 @@ private final class NativeMicrophone {
             return
         }
         starting = true
+        startAttempts = 0
+        retryWork?.cancel(); retryWork = nil
         #if os(iOS)
         // 权限早就给过时同步进 beginCapture：之前一律走异步回调，SMS
         // 朗读这种只开几秒的 100 流会在「等回调」里整段错过，日志里
@@ -944,14 +948,43 @@ private final class NativeMicrophone {
         #endif
     }
     private func beginCapture() {
-        guard active, !installedTap else { return }
+        guard active, !installedTap, !starting else { return }
+        starting = true
+        defer { starting = false }
         do {
             if format.isOpus { opusEncoder = try NativeOpusEncoder(rate: rate) }
+            #if os(iOS)
+            // 通话中系统音频路由会先切到 voice/HFP，会话激活和输入格式
+            // 都可能晚几百毫秒才稳。以前这里失败就直接 stop()，把
+            // active 打成 false，同一通电话后面的 100 流重试全部被
+            // 「active=false」跳过——对方就一直听不到。现在每次重试
+            // 都重新拉一次会话，失败只退避重试，不放弃这个麦克风对象。
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .default,
+                                        options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+                try session.setActive(true)
+            } catch {
+                onLog?(CWL("麦克风音频会话激活失败：{1}", [String(describing: error.localizedDescription)]))
+            }
+            #endif
             let input = engine.inputNode.outputFormat(forBus: 0)
-            guard input.sampleRate > 0, input.channelCount > 0,
-                  let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
-                  let converter = AVAudioConverter(from: input, to: output) else { throw ProtocolError.malformed(CWL("麦克风格式")) }
-            self.converter = converter
+            guard input.sampleRate > 0, input.channelCount > 0 else {
+                throw ProtocolError.malformed(CWL("麦克风输入为空（\(Int(input.sampleRate)) Hz / \(input.channelCount) 声道）"))
+            }
+            // 目标格式和输入完全一致时跳过 AVAudioConverter：48 kHz
+            // 通话流正好命中这个分支（24 kHz 朗读流则正常创建转换器）。
+            // 转换器在「同格式」上初始化失败会把整通电话的麦克风打死，
+            // 直接按 Float32 单声道读输入即可。
+            if input.sampleRate == Double(rate) && input.channelCount == 1 {
+                self.converter = nil
+            } else {
+                guard let output = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
+                      let converter = AVAudioConverter(from: input, to: output) else {
+                    throw ProtocolError.malformed(CWL("麦克风格式：输入 \(Int(input.sampleRate)) Hz / \(input.channelCount) 声道 → \(rate) Hz / 1 声道"))
+                }
+                self.converter = converter
+            }
             if case .setup = connection.state { connection.start(queue: .main) }
             let slots = self.slots
             engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: input) { [weak self] buffer, _ in
@@ -973,22 +1006,63 @@ private final class NativeMicrophone {
             }
             installedTap = true
             try engine.start()
+            startAttempts = 0
+            retryWork?.cancel(); retryWork = nil
             onLog?(CWL("{1} 麦克风已启动：{2} Hz 单声道", [String(describing: format.name), String(describing: rate)]))
-        } catch { onLog?(CWL("无法启动麦克风：{1}", [String(describing: error.localizedDescription)])); stop() }
+        } catch {
+            if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
+            engine.stop()
+            let current = engine.inputNode.outputFormat(forBus: 0)
+            let session = AVAudioSession.sharedInstance()
+            onLog?(CWL("无法启动麦克风：{1}（输入 {2} Hz/{3} 声道，会话 {4}/{5}，输入路由 {6}）",
+                        [String(describing: error.localizedDescription), String(describing: Int(current.sampleRate)),
+                         String(describing: current.channelCount), String(describing: session.category.rawValue),
+                         String(describing: session.mode.rawValue),
+                         session.currentRoute.inputs.map { $0.portType.rawValue }.joined(separator: ",")]))
+            scheduleRetry()
+        }
+    }
+    /// 起采失败不销毁对象：通话/朗读的 100 流每 8–9 秒会重开一次，
+    /// 只要保留 active，下一次 SETUP 或这里的退避重试还能接回来。
+    private func scheduleRetry() {
+        guard active, !installedTap else { return }
+        startAttempts += 1
+        guard startAttempts <= 8 else {
+            onLog?(CWL("麦克风连续 {1} 次起采失败，等下一次 100 流 SETUP 再试", [String(describing: startAttempts)]))
+            return
+        }
+        retryWork?.cancel()
+        let delay = startAttempts == 1 ? 0.6 : 1.0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.active, !self.installedTap, !self.starting else { return }
+            self.onLog?(CWL("麦克风起采重试第 {1} 次", [String(describing: self.startAttempts)]))
+            self.beginCapture()
+        }
+        retryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
     private func send(_ input: AVAudioPCMBuffer) {
-        guard let converter else { return }
         do {
-            let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * Double(rate) / input.format.sampleRate)) + 32
-            guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
-            var supplied = false, error: NSError?
-            let status = converter.convert(to: output, error: &error) { _, state in
-                if supplied { state.pointee = .noDataNow; return nil }
-                supplied = true; state.pointee = .haveData; return input
+            let samples: UnsafeMutablePointer<Float>
+            let frameCount: Int
+            if let converter {
+                let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * Double(rate) / input.format.sampleRate)) + 32
+                guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
+                var supplied = false, error: NSError?
+                let status = converter.convert(to: output, error: &error) { _, state in
+                    if supplied { state.pointee = .noDataNow; return nil }
+                    supplied = true; state.pointee = .haveData; return input
+                }
+                if status == .error { throw error ?? NSError(domain: "TDSMicrophone", code: 1) }
+                guard let channel = output.floatChannelData?[0] else { return }
+                samples = channel
+                frameCount = Int(output.frameLength)
+            } else {
+                guard let channel = input.floatChannelData?[0] else { return }
+                samples = channel
+                frameCount = Int(input.frameLength)
             }
-            if status == .error { throw error ?? NSError(domain: "TDSMicrophone", code: 1) }
-            guard let samples = output.floatChannelData?[0] else { return }
-            for index in 0..<Int(output.frameLength) {
+            for index in 0..<frameCount {
                 let scaled = samples[index].isFinite ? max(-32768, min(32767, samples[index] * 32768)) : 0
                 let sample = UInt16(bitPattern: Int16(scaled))
                 pending.append(UInt8(truncatingIfNeeded: sample >> 8)); pending.append(UInt8(truncatingIfNeeded: sample))
@@ -1014,6 +1088,8 @@ private final class NativeMicrophone {
     }
     /// 挂断/朗读结束后停采集，但保留对象与连接：下一通电话还能 start() 接回来。
     func suspendCapture() {
+        retryWork?.cancel(); retryWork = nil
+        startAttempts = 0
         guard active, installedTap else { return }
         engine.inputNode.removeTap(onBus: 0); installedTap = false
         engine.stop(); pending.removeAll()
@@ -1022,6 +1098,7 @@ private final class NativeMicrophone {
 
     func stop() {
         guard active else { return }; active = false
+        retryWork?.cancel(); retryWork = nil
         if installedTap { engine.inputNode.removeTap(onBus: 0); installedTap = false }
         engine.stop(); connection.cancel(); converter = nil; pending.removeAll()
     }

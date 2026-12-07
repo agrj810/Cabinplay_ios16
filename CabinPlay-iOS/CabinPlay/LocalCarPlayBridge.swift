@@ -35,6 +35,16 @@ final class LocalCarPlayBridge {
     /// 正能出图的那一帧。
     private var pushedPicture = false
     private var preRollSkipped = 0
+    // CarLink 出画前本机 CarPlay 已经在吐帧：以前这些帧只吸参数集、
+    // 全部丢掉，等 CarLink 22 秒才出画时第一个 IDR 早已过去，桥上
+    // 永远等不到关键帧（日志里 CarLink 帧 0、只能手动关/开 CarPlay）。
+    // 现在把最近一个 IDR 及其后的帧留在预滚缓冲，CarLink 一出画就
+    // 先补推这一小段，车机立刻有画面，再无缝接实时帧。
+    private var preRollBuffer: [Data] = []
+    private var preRollBytes = 0
+    private var preRollHasKeyFrame = false
+    private let preRollMaxFrames = 180
+    private let preRollMaxBytes = 8 * 1024 * 1024
     private var keyFrameRequester: (() -> Void)?
     private var keyFrameRequestWork: DispatchWorkItem?
 
@@ -59,6 +69,7 @@ final class LocalCarPlayBridge {
                 self.preRollSkipped = 0
                 if let record = self.configRecord {
                     self.pushConfigNow(record)
+                    self.flushPreRollIfPossible()
                 } else {
                     self.onLog?("帧桥：CarLink 已出画，但本机 CarPlay 的参数集还没凑齐，等帧到齐再推配置")
                 }
@@ -67,14 +78,19 @@ final class LocalCarPlayBridge {
                 // 只能手动关/开 CarPlay 才恢复。先等自然关键帧 2 秒，还
                 // 没有才补一次请求（此时视频通道已经稳下来）。
                 self.keyFrameRequestWork?.cancel()
-                let work = DispatchWorkItem { [weak self] in
-                    guard let self, self.clinkPlaying, !self.pushedPicture else { return }
-                    self.onLog?("帧桥：出画 6 秒仍没有关键帧，补发一次关键帧请求")
-                    self.keyFrameRequester?()
+                self.keyFrameRequestWork = nil
+                if self.pushedPicture {
+                    self.onLog?("帧桥：CarLink 已进入出画状态，预滚 IDR 段已补推，开始接实时帧")
+                } else {
+                    let work = DispatchWorkItem { [weak self] in
+                        guard let self, self.clinkPlaying, !self.pushedPicture else { return }
+                        self.onLog?("帧桥：出画 6 秒仍没有关键帧，补发一次关键帧请求")
+                        self.keyFrameRequester?()
+                    }
+                    self.keyFrameRequestWork = work
+                    self.onLog?("帧桥：CarLink 已进入出画状态，先等自然关键帧（6 秒后再补请求）")
+                    self.queue.asyncAfter(deadline: .now() + 6, execute: work)
                 }
-                self.keyFrameRequestWork = work
-                self.onLog?("帧桥：CarLink 已进入出画状态，先等自然关键帧（6 秒后再补请求）")
-                self.queue.asyncAfter(deadline: .now() + 6, execute: work)
             } else {
                 self.keyFrameRequestWork?.cancel()
                 self.keyFrameRequestWork = nil
@@ -83,6 +99,9 @@ final class LocalCarPlayBridge {
                 self.preRollSkipped = 0
                 self.pushedFrames = 0
                 self.clockStart = nil
+                self.preRollBuffer.removeAll()
+                self.preRollBytes = 0
+                self.preRollHasKeyFrame = false
                 self.audioQueue.async {
                     self.audioFormatKey = nil
                     self.audioPacketsPushed = 0
@@ -144,7 +163,26 @@ final class LocalCarPlayBridge {
             }
             keyFrame = units.contains { codec.isRandomAccess($0) }
         }
-        guard clinkPlaying else { return }
+        if !clinkPlaying {
+            // 出画前先攒「最近一个关键帧 + 后续帧」。没有关键帧的预滚
+            // 对车机没用，不占内存；有关键帧后开始留，超上限就整段丢，
+            // 等下一个 IDR（车机没 IDR 本来也解不出图）。
+            if keyFrame {
+                preRollBuffer = [data]
+                preRollBytes = data.count
+                preRollHasKeyFrame = true
+            } else if preRollHasKeyFrame {
+                preRollBuffer.append(data)
+                preRollBytes += data.count
+                if preRollBuffer.count > preRollMaxFrames || preRollBytes > preRollMaxBytes {
+                    preRollBuffer.removeAll()
+                    preRollBytes = 0
+                    preRollHasKeyFrame = false
+                    onLog?("帧桥：出画前预滚超过 \(preRollMaxFrames) 帧，丢掉等下一个关键帧")
+                }
+            }
+            return
+        }
         // 配置还没推成：别让帧闸门永久关着——随帧流节流重试推配置。
         if !configPushed {
             ausSinceConfigAttempt += 1
@@ -154,6 +192,8 @@ final class LocalCarPlayBridge {
             }
             guard configPushed else { return }
         }
+        // 参数集在出画后才凑齐：先把预滚里的 IDR 段补推出去，再走当前帧。
+        flushPreRollIfPossible()
         // 首个关键帧之前不推：这批 AU 可能只有参数集/非 IDR 帧，推过去
         // 车机会从等待画面切到黑屏等 IDR。跳过期最多约 1.5 秒，超过就
         // 照常推，避免源头迟迟不给关键帧时永远不出画。
@@ -227,6 +267,41 @@ final class LocalCarPlayBridge {
     /// 通话/朗读（100 流）独占窗口：每来一个包往后推 0.9 秒。车机侧只有一路
     /// AAC 解码器，通话期间音乐和播报都必须整段让位，不能交错进同一个 PID。
     private var voiceUntil: UInt64 = 0
+
+    /// 把出画前攒下的 IDR 段补推给车机。只在桥队列上调用。
+    private func flushPreRollIfPossible() {
+        guard clinkPlaying, configPushed, !preRollBuffer.isEmpty else { return }
+        if clockStart == nil { clockStart = DispatchTime.now() }
+        let frames = preRollBuffer
+        let bytes = preRollBytes
+        preRollBuffer.removeAll()
+        preRollBytes = 0
+        preRollHasKeyFrame = false
+        var pushed = 0
+        let startMicros = Int64(DispatchTime.now().uptimeNanoseconds
+                                - (clockStart?.uptimeNanoseconds ?? 0)) / 1000
+        let interval = Int64(1_000_000 / max(fps, 1))
+        for (index, frame) in frames.enumerated() {
+            let isKey = index == 0
+            // 预滚帧不能全用「现在」：同一微秒塞几十帧，核心排不出播放
+            // 间隔会只显示最后一帧。按帧率补回真实间隔。
+            let pts = startMicros + Int64(index) * interval
+            if CarLinkCore.shared.pushFrame(frame, ptsMicros: pts, keyFrame: isKey) {
+                pushedFrames += 1
+                pushed += 1
+                if isKey { pushedPicture = true }
+                keyFrameRequestWork?.cancel()
+                keyFrameRequestWork = nil
+            } else {
+                framePushFailures += 1
+                onLog?("帧桥：补推预滚帧被拒（\(frame.count) 字节）——核心没在出画状态或会话已断")
+                break
+            }
+        }
+        if pushed > 0 {
+            onLog?("帧桥：CarLink 出画，补推预滚 IDR 段 \(pushed) 帧（\(bytes) 字节已清）")
+        }
+    }
 
     /// 接收端 tap 到的主流 AAC 帧。hostMicros 是 CarPlayAudio 的
     /// browserTimestamp（主机开机单调时钟微秒），喂核心前必须换算到
