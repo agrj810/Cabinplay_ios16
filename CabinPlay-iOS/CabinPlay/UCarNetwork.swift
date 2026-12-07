@@ -64,6 +64,8 @@ final class UCarNetworkJoiner {
     /// apply 回了 alreadyAssociated：系统认定已连在目标网络上，轮询时可
     /// 直接采信当前地址（SSID 读不到时这是唯一的「已入网」证据）。
     private var applyClaimedAssociated = false
+    /// apply 回调无错误：系统接受了加入申请，但还没证明已经切到目标网络。
+    private var applyAccepted = false
     private var didJoin = false
     /// SSID 已是目标网络、但 en0 地址还是入网前那个：给 DHCP 6 秒换地址，
     /// 避免拿旧网络地址去连车机（真机见过 SSID 先对、地址后到的窗口）。
@@ -139,6 +141,7 @@ final class UCarNetworkJoiner {
         warnedSlow = false
         didJoin = false
         applyClaimedAssociated = false
+        applyAccepted = false
         lastApplyAt = nil
         applyFailed = false
         reapplyCount = 0
@@ -211,6 +214,7 @@ final class UCarNetworkJoiner {
                     self.onStatus?("入网中：请去系统设置手动连「\(ssid)」")
                 }
             } else {
+                self.applyAccepted = true
                 self.onLog?("UCar 入网：系统已接受加入「\(ssid)」，等本机地址变化确认入网（实况每 1.5 秒一行）")
             }
             // join() 已经起了轮询；这里再 startPolling 会把 90 秒 deadline
@@ -283,10 +287,25 @@ final class UCarNetworkJoiner {
             }
         }
         // 成功判据四：ServerInfo 直接给了车机地址、且本机已与它同 /24。
+        // 但“同 /24”本身不是入网证据——iPhone 自己的热点、别的 192.168.43
+        // 网络都能命中。14:29 日志里就是这样：apply 刚发出 7 毫秒就靠同
+        // /24 宣布入网，实际根本没连上「吉利星愿」，CarLink 对着错误网络上
+        // 的地址鉴权 8 秒超时。现在必须等系统回调说 alreadyAssociated，或
+        // 程序化加入已被接受、且地址在 6 秒内没再变化，才采信同 /24。
         if let bleCarIP = pendingBleCarIP,
+           applyClaimedAssociated || applyAccepted,
            let local = addresses.first(where: { Self.sameSlash24($0, bleCarIP) }) {
-            joined(localIP: local, via: "本机地址已与 ServerInfo 给的车机地址 \(bleCarIP) 同 /24")
-            return
+            if applyClaimedAssociated || ssidNow == pendingSSID {
+                joined(localIP: local, via: "系统确认已关联目标网络后，本机地址与车机地址同 /24")
+                return
+            }
+            if ssidMatchSince == nil {
+                ssidMatchSince = Date()
+                onLog?("UCar 入网：系统已接受加入，本机地址 \(local) 与车机同 /24，但地址还没变——再等 6 秒确认（防止连在别的 192.168.43 网络上）")
+            } else if Date().timeIntervalSince(ssidMatchSince!) >= 6 {
+                joined(localIP: local, via: "系统已接受加入且地址未变（按同网重连采信）")
+                return
+            }
         }
 
         // 入网重申请：系统接受加入后约 15 秒仍没拿到新地址（判据一

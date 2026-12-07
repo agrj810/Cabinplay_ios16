@@ -183,11 +183,11 @@ final class NativeReceiver {
         queue.async { [weak self] in self?.requestKeyFrameOnQueue(reason: reason) }
     }
     private func requestKeyFrameOnQueue(reason: String) {
-        let now = DispatchTime.now()
-        if keyframeWantedSince == nil { keyframeWantedSince = now; keyframeAttempts = 0; keyframeReason = reason }
-        // 250 ms throttle: several viewers recovering together share one request.
-        if let last = keyframeLastSent, now.uptimeNanoseconds - last.uptimeNanoseconds < 250_000_000 { return }
-        sendKeyFrameRequest()
+        // CarPlay 的 forceKeyFrame 是 AirPlay 口令：这台车机上每次发出去
+        // 几毫秒后 iPhone 就把事件通道关了（11:59/14:29 两份日志都实锤），
+        // 之后视频彻底停。现在只在日志里记一笔，等自然关键帧；出画前的
+        // IDR 由帧桥预滚补推，不靠这条命令。
+        log(CWL("跳过关键帧请求（{1}）：forceKeyFrame 会关闭事件通道，等自然关键帧/帧桥预滚", [reason]))
     }
     private func sendKeyFrameRequest() {
         guard keyframeWantedSince != nil else { return }
