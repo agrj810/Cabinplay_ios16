@@ -726,6 +726,17 @@ struct ContentView: View {
         // 时把模式推给核心一次，并清掉核心里可能残留的校准矩形。
         CarLinkCore.shared.applyTouchMode()
         flowLocalIP = localIP
+        // 第一次配对/本机配对记录丢了时，车机侧要弹确认、密钥交换也慢，
+        // 8 秒看门狗经常在「配对认证…」阶段就把会话掐了（14:29 日志：
+        // 每候选都卡到 8 秒整超时）。首次配对给 20 秒、总预算 45 秒；
+        // 已经配过的车维持原来的 8 秒，日常失败不拖时间。
+        let unitKey = bleProbe.foundDeviceId ?? lastCarDeviceId
+        let needsFirstPair = !ClinkTrust.hasStable(unitKey: unitKey)
+        clinkFlow.config.attemptTimeout = needsFirstPair ? 20 : 8
+        clinkFlow.config.budget = needsFirstPair ? 45 : 30
+        if needsFirstPair {
+            appendLog("CarLink 首次配对：单次认证等待放宽到 20 秒（车机屏幕上的码要对上，配对成功后以后免码）")
+        }
         clinkFlow.begin(candidates: candidates, localIP: localIP)
     }
 
