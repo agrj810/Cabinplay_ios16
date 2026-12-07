@@ -554,6 +554,7 @@ final class CarPlayAudio {
     }
 
     private static func finishTelephony(reason: String) {
+        DispatchQueue.main.async {
         let session = AVAudioSession.sharedInstance()
         let keepAlive = BackgroundKeepAlive.holdsAudioSession
         var options: AVAudioSession.CategoryOptions = [.allowBluetoothA2DP]
@@ -565,6 +566,7 @@ final class CarPlayAudio {
             instance.resumeAfterTelephony()
         }
         routeLogSink?(CWL("{1}：音乐恢复，路由 {2}", [reason, AudioOutputPolicy.routeSummary]))
+        }
     }
 
     fileprivate func suspendForTelephony() {
@@ -614,7 +616,7 @@ final class CarPlayAudio {
 
     /// 所有实例都不再占用麦克风时，把共享音频会话拨回纯播放。
     private static func restorePlaybackIfNoDuplex(reason: String) {
-        renderQueue.async {
+        DispatchQueue.main.async {
             guard !musicInstances.allObjects.contains(where: { $0.duplexRegistered }) else { return }
             let session = AVAudioSession.sharedInstance()
             let keepAlive = BackgroundKeepAlive.holdsAudioSession
@@ -633,17 +635,24 @@ final class CarPlayAudio {
         guard streamType == 100, duplexRegistered == false, let microphone else { return }
         duplexRegistered = true
         micReleased = false
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
-        try? session.setActive(true)
-        #endif
         Self.acquireCall("mic:\(connectionID)", reason: reason)
         onLog?(CWL("通话账：mic 入册（{1}，在册 {2}）", [reason, Self.callUserSummary()]))
         lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
         startVoiceWatchdog()
         onLog?(CWL("麦克风采集启动已排队"))
-        DispatchQueue.main.async { microphone.start() }
+        let micLog = onLog
+        // 音频会话切 playAndRecord + 激活会阻塞几百毫秒到数秒；以前在
+        // 收包队列上做，后面的音乐包全排在它后面，08:17 日志里声音
+        // 比画面晚 10 秒就是这么来的。挪到主线程，收包队列只记账。
+        DispatchQueue.main.async {
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+            try? session.setActive(true)
+            #endif
+            microphone.onLog = micLog
+            microphone.start()
+        }
     }
 
     /// 100 流再来包时把麦克风接回去（同一个流不会重建，setUp 只做一次）。
@@ -651,15 +660,19 @@ final class CarPlayAudio {
         guard micReleased, streamType == 100, let microphone, !duplexRegistered else { return }
         micReleased = false
         duplexRegistered = true
-        #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
-        try? session.setActive(true)
-        #endif
         Self.acquireCall("mic:\(connectionID)", reason: "麦克风重接")
         lastVoicePacketAt = ProcessInfo.processInfo.systemUptime
         startVoiceWatchdog()
-        DispatchQueue.main.async { microphone.start() }
+        let micLog = onLog
+        DispatchQueue.main.async {
+            #if os(iOS)
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+            try? session.setActive(true)
+            #endif
+            microphone.onLog = micLog
+            microphone.start()
+        }
         onLog?(CWL("通话/语音流重新开始：麦克风已接回"))
     }
 

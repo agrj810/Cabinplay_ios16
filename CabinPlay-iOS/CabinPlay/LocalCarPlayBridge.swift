@@ -83,10 +83,17 @@ final class LocalCarPlayBridge {
                 self.preRollSkipped = 0
                 self.pushedFrames = 0
                 self.clockStart = nil
-                self.audioFormatKey = nil
-                self.audioPacketsPushed = 0
-                self.audioPushFailures = 0
-                self.audioPacketsHeldBack = 0
+                self.audioQueue.async {
+                    self.audioFormatKey = nil
+                    self.audioPacketsPushed = 0
+                    self.audioPushFailures = 0
+                    self.audioPacketsHeldBack = 0
+                    self.audioPacketsStale = 0
+                    self.audioPushByStream.removeAll()
+                    self.audioClockStart = nil
+                    self.voiceUntil = 0
+                    self.announcementUntil = 0
+                }
                 // 车机不再出画：声音回到本机（A2DP/扬声器）。
                 CarPlayAudio.carPlaysAudio = false
             }
@@ -194,6 +201,13 @@ final class LocalCarPlayBridge {
 
     // MARK: 音频桥（主流 AAC tap → 车机核心，与视频共用一条时间线）
 
+    /// 音频单独一条队列：视频 pushFrame 被车机背压卡住时，声音包不能
+    /// 跟着排在视频后面。2026-12-07 08:17 日志里「声音包比画面时钟迟到
+    /// 约 10 秒」就是同一条串行队列被视频堵住，等排到时整段音乐已经过期。
+    private let audioQueue = DispatchQueue(label: "cabinplay.localcarplay.bridge.audio", qos: .userInteractive)
+    private var audioClockStart: DispatchTime?
+    private var audioPacketsStale = 0
+    private var audioPushByStream: [Int: Int] = [:]
     private var audioFormatKey: String?
     private var audioPacketsPushed = 0
     private var audioPushFailures = 0
@@ -220,7 +234,7 @@ final class LocalCarPlayBridge {
     /// offset 把音视频一起映射到传输时钟，两边 epoch 不一致声音会被
     /// 核心队列压住丢掉。本机扬声器播放是另一条路，这里只是多喂一份。
     func appendAudio(stream: Int, samples: Data, hostMicros: UInt64, format: ReceiverAudioFormat) {
-        queue.async { [weak self] in
+        audioQueue.async { [weak self] in
             guard let self else { return }
             // 非 AAC 的包不归这条桥（tap 只装在主流 AAC 实例上，这里
             // 只是双保险）：计数并节流打日志，不再无声放过；车机还没
@@ -239,7 +253,21 @@ final class LocalCarPlayBridge {
                 }
                 return
             }
-            if self.clockStart == nil { self.clockStart = DispatchTime.now() }
+            if self.audioClockStart == nil {
+                self.audioClockStart = self.clockStart ?? DispatchTime.now()
+            }
+            // 已经排到 1.5 秒以前的音频不再往车机送：说明前面被视频/核心
+            // 背压堵住了，继续送只会得到「贴着当前时刻」的过期声音，
+            // 车机解码器还容易被时间戳跳变搅乱。
+            let nowMicros = Int64(DispatchTime.now().uptimeNanoseconds / 1000)
+            let ageMicros = nowMicros - Int64(hostMicros)
+            if ageMicros > 1_500_000 {
+                self.audioPacketsStale += 1
+                if self.audioPacketsStale == 1 || self.audioPacketsStale % 300 == 0 {
+                    self.onLog?("音频桥：声音包已过期 \(ageMicros / 1000) 毫秒，跳过（累计 \(self.audioPacketsStale) 个）")
+                }
+                return
+            }
             // 播报仲裁：101 与 102 在车机侧共用同一条音频声道（都登记成
             // 102，格式键完全一致，核心不会为此重建解码器）。101 到场就开
             // 一个 0.6 秒的让位窗口，窗口内的 102 包直接丢。
@@ -265,7 +293,7 @@ final class LocalCarPlayBridge {
                 self.audioPacketsYielded += 1
                 return
             }
-            let epochMicros = (self.clockStart?.uptimeNanoseconds ?? 0) / 1000
+            let epochMicros = (self.audioClockStart?.uptimeNanoseconds ?? 0) / 1000
             let ptsMicros = max(0, Int64(hostMicros) - Int64(epochMicros))
             let key = "\(carStream)/\(format.sampleRate)/\(format.channels)"
             if self.audioFormatKey != key {
@@ -299,6 +327,11 @@ final class LocalCarPlayBridge {
             }
             if pushCode == 0 {
                 audioPacketsPushed += 1
+                let streamCount = (audioPushByStream[stream] ?? 0) + 1
+                audioPushByStream[stream] = streamCount
+                if streamCount == 1, stream == 100 || stream == 101 {
+                    onLog?("音频桥：流 \(stream) 首个声音包已推进车机核心（\(samples.count) 字节）")
+                }
                 // 周期计数不在这里打了：改由核心侧按「真正写进 TS 发
                 // 往车机的帧数」每 500 帧打一行「已向车机送出 N 个声音
                 // 包」——那是更准的口径（这里数的只是核心收下入队的
