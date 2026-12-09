@@ -732,11 +732,13 @@ struct ContentView: View {
         // 已经配过的车维持原来的 8 秒，日常失败不拖时间。
         let unitKey = bleProbe.foundDeviceId ?? lastCarDeviceId
         let needsFirstPair = !ClinkTrust.hasStable(unitKey: unitKey)
-        clinkFlow.config.attemptTimeout = needsFirstPair ? 20 : 8
-        clinkFlow.config.budget = needsFirstPair ? 45 : 30
-        if needsFirstPair {
-            appendLog("CarLink 首次配对：单次认证等待放宽到 20 秒（车机屏幕上的码要对上，配对成功后以后免码）")
-        }
+        // 12-09 日志里车机是「已存配对」却仍在 8 秒整被掐：08:20:22
+        // 看门狗停会话，08:20:25 车机才回会话结束，08:20:27 Wi-Fi 就
+        // 没了。8 秒对「车机弹确认/密钥换 IP 后重算」都太短，统一给
+        // 20 秒；首次配对 25 秒，总预算 45 秒。
+        clinkFlow.config.attemptTimeout = needsFirstPair ? 25 : 20
+        clinkFlow.config.budget = 45
+        appendLog("CarLink 认证等待：本次单次 \(Int(clinkFlow.config.attemptTimeout)) 秒（已存配对也要给车机确认/重算密钥留时间）")
         clinkFlow.begin(candidates: candidates, localIP: localIP)
     }
 

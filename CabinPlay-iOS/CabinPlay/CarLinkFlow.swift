@@ -150,6 +150,12 @@ final class CarLinkFlow {
         }
         watchdogWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + config.attemptTimeout, execute: work)
+        // 4 秒还没协商：大概率车机屏幕弹了「是否允许连接」或旧密钥
+        // 正在被拒。补一行提示，别让用户只看到「配对认证…」干等。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.isActive, !self.hit, !self.settled else { return }
+            self.onLog?("CarLink 仍在配对认证（已 4 秒）——车机屏幕若弹出连接确认，请在车机上点允许；若反复超时，下一轮会要求重新输车机当前配对码")
+        }
     }
 
     private func settleFailure(reason: String) {
