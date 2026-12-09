@@ -19,6 +19,11 @@ final class SameDeviceProbe {
     private var requested = false
     private var controlConnected = false
     private var expectsLocalControl = true
+    /// StartSession 的重试阶梯（主端口之外）：7001、系统临时端口。
+    /// 由接收端在备用监听就绪后回填；缺省为空＝继续用主端口。
+    private var alternatePorts: [UInt16] = []
+    /// 等回连超时后的刷新钩子：先重注册 Bonjour，完成后再重发 StartSession。
+    var onBonjourRefresh: ((_ done: @escaping () -> Void) -> Void)?
     var onLog: ((String) -> Void)?
     var onFinished: ((String) -> Void)?
     var onStage: ((String) -> Void)?
@@ -61,9 +66,35 @@ final class SameDeviceProbe {
         controlConnected = true
         stage(CWL("CarPlay 控制连接已建立，正在协商会话"))
     }
-    private func requestSession(_ configuration: ReceiverConfiguration) throws {
+    func setAlternatePorts(_ ports: [UInt16]) {
+        guard active else { return }
+        alternatePorts = ports
+    }
+
+    /// 第 index 次重试用的端口：0 主端口，其后依次走备用端口。
+    private func portForAttempt(_ index: Int, primary: UInt16) -> UInt16 {
+        guard index > 0, index - 1 < alternatePorts.count else { return primary }
+        return alternatePorts[index - 1]
+    }
+
+    /// 补发 0x5703：识别一过先发一次、每次 StartSession 前再发；系统
+    /// 发 0x5702 来问也回。构造失败只记日志，不掀翻会话。
+    private func sendWiFiConfiguration(_ configuration: ReceiverConfiguration) {
+        do {
+            try send(AccessoryMessages.wifiConfiguration(ssid: configuration.ssid,
+                password: configuration.password, channel: configuration.wifiChannel))
+            onLog?(CWL("已发送配件 Wi-Fi 配置（0x5703）：网络「{1}」信道 {2} 安全 {3}",
+                [String(describing: configuration.ssid), String(describing: configuration.wifiChannel),
+                 String(describing: AccessoryMessages.securityValue(forPassword: configuration.password))]))
+        } catch {
+            onLog?(CWL("配件 Wi-Fi 配置（0x5703）没发成：{1}", [String(describing: error)]))
+        }
+    }
+
+    private func requestSession(_ configuration: ReceiverConfiguration, port: UInt16) throws {
+        sendWiFiConfiguration(configuration)
         let wifi = try AccessoryMessages.WiFi(ssid: configuration.ssid, password: configuration.password, channel: configuration.wifiChannel)
-        try send(AccessoryMessages.startSession(address: configuration.address, port: configuration.port,
+        try send(AccessoryMessages.startSession(address: configuration.address, port: port,
             deviceID: configuration.deviceID, wifi: wifi))
     }
     private func stage(_ message: String) { onLog?(message); onStage?(message) }
@@ -123,7 +154,10 @@ final class SameDeviceProbe {
         case 0xaa04: finish(CWL("iOS 拒绝了配件认证（0xAA04）"))
         case 0xaa05: authenticated = true; stage(CWL("iOS 已接受配件认证"))
         case 0x1d00: try send(AccessoryMessages.identification(name: configuration.name, deviceID: configuration.deviceID))
-        case 0x1d02: identified = true; stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
+        case 0x1d02:
+            identified = true; stage(CWL("iOS 已接受配件识别，正在等待 CarPlay 可用通知"))
+            sendWiFiConfiguration(configuration)
+        case 0x5702: sendWiFiConfiguration(configuration)
         case 0x1d03:
             let rejected = message.parameters.map { String(format: "%04X:%@", $0.id, $0.value.prefix(32).map { String(format: "%02X", $0) }.joined()) }.joined(separator: ",")
             finish(CWL("iOS 拒绝了配件识别（0x1D03）：{1}", [String(describing: rejected)]))
@@ -136,20 +170,34 @@ final class SameDeviceProbe {
                 }
             }
             if controlConnected || (!expectsLocalControl && requested) { return }
-            try requestSession(configuration)
+            try requestSession(configuration, port: portForAttempt(0, primary: configuration.port))
             if !requested && expectsLocalControl {
                 let run = generation
-                for delay in [3.0, 6.0, 9.0] {
+                // 阶梯：主口 → 7001 → 系统临时口（备用监听就绪后回填）。
+                // 备用端口还没到就继续用主口，不空等。
+                for (index, delay) in [3.0, 6.0, 9.0].enumerated() {
                     DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                         guard let self, self.active, self.generation == run, !self.controlConnected else { return }
-                        do { try self.requestSession(configuration) }
+                        let port = self.portForAttempt(index + 1, primary: configuration.port)
+                        do { try self.requestSession(configuration, port: port) }
+                        catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
+                    }
+                }
+                // 15 秒仍无回连：先重注册 Bonjour，完成后再用主口重发。
+                DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                    guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                    guard let refresh = self.onBonjourRefresh else { return }
+                    self.onLog?(CWL("等回连超时（15 秒无连接）：先重注册 Bonjour 广播，完成后重发 StartSession"))
+                    refresh { [weak self] in
+                        guard let self, self.active, self.generation == run, !self.controlConnected else { return }
+                        do { try self.requestSession(configuration, port: configuration.port) }
                         catch { self.finish(CWL("会话重试失败：{1}", [String(describing: error)])) }
                     }
                 }
             }
             requested = true
             stage(expectsLocalControl
-                ? CWL("已请求在 {1}:{2} 启动 CarPlay，会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
+                ? CWL("已请求在 {1}:{2} 启动 CarPlay（重试阶梯 主口→7001→临时），会话正在等待 TCP 连接", [String(describing: configuration.address), String(describing: configuration.port)])
                 : CWL("已向 {1}（{2}:{3}）请求 CarPlay。请保持此 App 运行并查看 iPad 画面。", [String(describing: configuration.name), String(describing: configuration.address), String(describing: configuration.port)]))
         default: onLog?(String(format: CWL("未处理的配件消息 0x%04X"), message.id))
         }

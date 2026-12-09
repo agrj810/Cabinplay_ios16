@@ -95,6 +95,8 @@ final class LocalCarPlaySession: ObservableObject {
     @Published private(set) var keepAliveActive = false
     private var identity: AccessoryIdentity?
     private var configuration: ReceiverConfiguration?
+    /// 备用端口（7001、系统临时端口）可能在探针启动前就回填，先存着。
+    private var pendingAlternatePorts: [UInt16] = []
     private var startParams: (width: Int, height: Int, fps: Int)?
     /// 本次启动的地址是上层兜底给的（不保证已在网卡上）：beginStart
     /// 校验时放宽「地址须属于本机」一项，靠地址看门狗事后对齐。
@@ -469,7 +471,9 @@ final class LocalCarPlaySession: ObservableObject {
             ssid: wifi.ssid,
             password: wifi.password,
             deviceID: ReceiverConfiguration.persistentDeviceID())
-        config.port = 7001
+        // 与上游 0b6b156 对齐：主端口 7000；7001 与系统临时端口由接收端
+        // 额外监听，作为 StartSession 的重试阶梯。
+        config.port = 7000
         config.width = width
         config.height = height
         config.maxFPS = fps
@@ -489,12 +493,13 @@ final class LocalCarPlaySession: ObservableObject {
         }
         configuration = config
         boundAddress = address
+        pendingAlternatePorts.removeAll()
         wireCallbacks()
         phase = .starting
         // 密码只打位数、绝不打原文：下一份日志能直接核对喂给
         // StartSession 的密码非空（空密码卡死就是这么对出来的）。
         let passwordNote = wifi.password.isEmpty ? "无密码（开放网络）" : "密码 \(wifi.password.count) 位"
-        onLog?("本机 CarPlay：启动中——本机地址 \(address):7001，画面 \(width)×\(height) @\(fps)，Wi-Fi「\(wifi.ssid)」\(passwordNote)（来源：\(wifi.source)）")
+        onLog?("本机 CarPlay：启动中——本机地址 \(address):7000，画面 \(width)×\(height) @\(fps)，Wi-Fi「\(wifi.ssid)」\(passwordNote)（来源：\(wifi.source)）")
         // 保活不在这里开：它一开就抢先激活音频会话（SoloAmbient），而
         // 今天卡 StartSession 的轮次（14:25/14:31/14:56）全都开了保活、
         // 出画的轮次（13:08/14:20）都没开——时机嫌疑最大。改为首帧送入
@@ -629,6 +634,19 @@ final class LocalCarPlaySession: ObservableObject {
             self.phase = .linking
             self.onLog?("本机 CarPlay：接收端已在 \(port) 端口就绪，开始发布本机配件端点")
             self.sameDevice.start(configuration: config, identity: identity)
+            if !self.pendingAlternatePorts.isEmpty {
+                self.sameDevice.setAlternatePorts(self.pendingAlternatePorts)
+            }
+        }
+        receiver.onAlternatePorts = { [weak self] ports in
+            guard let self else { return }
+            self.pendingAlternatePorts = ports
+            self.sameDevice.setAlternatePorts(ports)
+            self.onLog?("本机 CarPlay：备用端口已就绪 \(ports)，StartSession 阶梯 主口→7001→临时")
+        }
+        sameDevice.onBonjourRefresh = { [weak self] done in
+            guard let self else { done(); return }
+            self.receiver.refreshBonjourRegistration(completion: done)
         }
         sameDevice.onFinished = { [weak self] message in
             guard let self else { return }
