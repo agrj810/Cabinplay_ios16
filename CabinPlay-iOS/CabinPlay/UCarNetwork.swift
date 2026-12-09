@@ -58,6 +58,8 @@ final class UCarNetworkJoiner {
     /// apply 报错走手动路（用户拒绝/程序化失败）时不重申请。
     private var lastApplyAt: Date?
     private var applyFailed = false
+    /// 用户在系统弹窗里点了拒绝：这时不能拿同 /24 兜底，必须等手动连。
+    private var applyDenied = false
     private var reapplyCount = 0
     /// 入网前 en0 上的全部 IPv4（基线）。新地址 = 不在基线里的私有地址。
     private var baselineAddresses: Set<String> = []
@@ -70,6 +72,12 @@ final class UCarNetworkJoiner {
     /// SSID 已是目标网络、但 en0 地址还是入网前那个：给 DHCP 6 秒换地址，
     /// 避免拿旧网络地址去连车机（真机见过 SSID 先对、地址后到的窗口）。
     private var ssidMatchSince: Date?
+    /// 系统称已关联、但 SSID 读不到时的 6 秒确认计时（与 SSID 计时分开，
+    /// 否则 SSID 一读不到就被判据二的 else 每轮清零，永远等不到 6 秒）。
+    private var associatedWaitSince: Date?
+    /// apply 已被接受、但 SSID 读不到、只靠同 /24 时的 6 秒确认计时。
+    /// 同上，必须独立，不能被 SSID 判据的清零逻辑踩掉。
+    private var sameSubnetWaitSince: Date?
     private var completion: ((Result?) -> Void)?
     private var finished = false
 
@@ -144,8 +152,11 @@ final class UCarNetworkJoiner {
         applyAccepted = false
         lastApplyAt = nil
         applyFailed = false
+        applyDenied = false
         reapplyCount = 0
         ssidMatchSince = nil
+        associatedWaitSince = nil
+        sameSubnetWaitSince = nil
         self.completion = completion
 
         pendingSSID = ssid
@@ -206,6 +217,7 @@ final class UCarNetworkJoiner {
                 } else if nsError.domain == NEHotspotConfigurationErrorDomain,
                           nsError.code == NEHotspotConfigurationError.userDenied.rawValue {
                     self.applyFailed = true
+                    self.applyDenied = true
                     self.onLog?("UCar 入网：系统弹窗被拒绝了。改走手动：去系统设置→Wi-Fi 连「\(ssid)」\((psk?.isEmpty == false) ? "，密码就是蓝牙带回的那个（已存下）" : "")，连上后这边会自动往下走")
                     self.onStatus?("入网中：请去系统设置手动连「\(ssid)」")
                 } else {
@@ -278,13 +290,15 @@ final class UCarNetworkJoiner {
                 joined(localIP: local, via: "系统称已关联目标网络（alreadyAssociated）")
                 return
             }
-            if ssidMatchSince == nil {
-                ssidMatchSince = Date()
+            if associatedWaitSince == nil {
+                associatedWaitSince = Date()
                 onLog?("UCar 入网：系统称已关联目标网络，但本机地址 \(local) 还是入网前那个——等 DHCP 换地址再启动（最多 6 秒）")
-            } else if Date().timeIntervalSince(ssidMatchSince!) >= 6 {
+            } else if Date().timeIntervalSince(associatedWaitSince!) >= 6 {
                 joined(localIP: local, via: "系统称已关联目标网络（地址未变，按同网重连采信）")
                 return
             }
+        } else {
+            associatedWaitSince = nil
         }
         // 成功判据四：ServerInfo 直接给了车机地址、且本机已与它同 /24。
         // 但“同 /24”本身不是入网证据——iPhone 自己的热点、别的 192.168.43
@@ -292,20 +306,28 @@ final class UCarNetworkJoiner {
         // /24 宣布入网，实际根本没连上「吉利星愿」，CarLink 对着错误网络上
         // 的地址鉴权 8 秒超时。现在必须等系统回调说 alreadyAssociated，或
         // 程序化加入已被接受、且地址在 6 秒内没再变化，才采信同 /24。
+        // 程序化加入报错（非用户拒绝）且 SSID 读不到时，允许同 /24 在
+        // 6 秒后先交给 CarLink 真连接验证——否则 apply 报 internal error
+        // 的机器会在这里死等 90 秒，表现就是「最近几个版本很难连」。
+        let joinUnconfirmed = applyFailed && !applyDenied && ssidNow == nil
         if let bleCarIP = pendingBleCarIP,
-           applyClaimedAssociated || applyAccepted,
+           applyClaimedAssociated || applyAccepted || joinUnconfirmed,
            let local = addresses.first(where: { Self.sameSlash24($0, bleCarIP) }) {
             if applyClaimedAssociated || ssidNow == pendingSSID {
                 joined(localIP: local, via: "系统确认已关联目标网络后，本机地址与车机地址同 /24")
                 return
             }
-            if ssidMatchSince == nil {
-                ssidMatchSince = Date()
-                onLog?("UCar 入网：系统已接受加入，本机地址 \(local) 与车机同 /24，但地址还没变——再等 6 秒确认（防止连在别的 192.168.43 网络上）")
-            } else if Date().timeIntervalSince(ssidMatchSince!) >= 6 {
+            if sameSubnetWaitSince == nil {
+                sameSubnetWaitSince = Date()
+                onLog?(joinUnconfirmed
+                    ? "UCar 入网：程序化加入报错且读不到 Wi-Fi 名，但本机地址 \(local) 与车机同 /24——再等 6 秒，随后先交给 CarLink 真连接验证"
+                    : "UCar 入网：系统已接受加入，本机地址 \(local) 与车机同 /24，但地址还没变——再等 6 秒确认（防止连在别的 192.168.43 网络上）")
+            } else if Date().timeIntervalSince(sameSubnetWaitSince!) >= 6 {
                 joined(localIP: local, via: "系统已接受加入且地址未变（按同网重连采信）")
                 return
             }
+        } else {
+            sameSubnetWaitSince = nil
         }
 
         // 入网重申请：系统接受加入后约 15 秒仍没拿到新地址（判据一
