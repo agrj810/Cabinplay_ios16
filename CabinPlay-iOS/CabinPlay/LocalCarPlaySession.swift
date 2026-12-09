@@ -500,15 +500,14 @@ final class LocalCarPlaySession: ObservableObject {
         // StartSession 的密码非空（空密码卡死就是这么对出来的）。
         let passwordNote = wifi.password.isEmpty ? "无密码（开放网络）" : "密码 \(wifi.password.count) 位"
         onLog?("本机 CarPlay：启动中——本机地址 \(address):7000，画面 \(width)×\(height) @\(fps)，Wi-Fi「\(wifi.ssid)」\(passwordNote)（来源：\(wifi.source)）")
-        // 保活不在这里开：它一开就抢先激活音频会话（SoloAmbient），而
-        // 今天卡 StartSession 的轮次（14:25/14:31/14:56）全都开了保活、
-        // 出画的轮次（13:08/14:20）都没开——时机嫌疑最大。改为首帧送入
-        // 显示层（previewDidDisplayFirstFrame）之后才开启。
-        // 注：CarWithin 原版是在会话启动前就开的（其源码注释称等退到
-        // 后台再开可能抢不到音频会话；保活文件本身与原版逐字一致）。
-        // 本版按真机对账故意改晚做一次对照：若复验仍卡 StartSession，
-        // 说明不是保活时机的事，再按原版口径改回。
+        // 保活时机按上游 e9f1665 改回原版口径：会话启动前就开，等回连
+        // 期间先把音频会话激活（12-09 日志仍卡 StartSession，已排除
+        // 「保活开得早导致卡住」这个假设）。首帧处保留兜底补开。
         keepAlive.onLog = { [weak self] in self?.onLog?("本机 CarPlay：\($0)") }
+        if !keepAliveActive {
+            keepAliveActive = keepAlive.start()
+            onLog?("本机 CarPlay：会话启动前开启后台保活（等回连期间先激活音频会话）")
+        }
         receiver.start(configuration: config, identity: loadedIdentity)
         watchStartupAddress(expected: address)
         scheduleNoCallbackHint()

@@ -15,7 +15,7 @@ import Foundation
 
 enum BuildInfo {
     /// 构建标记：每次改动都要改这一行。
-    static let stamp = "12-09 上游移植"
+    static let stamp = "12-09 上游移植2"
 
     /// 可执行文件的编译时间（CI 出包时间），全用最基础的 Foundation，
     /// 不碰任何带可用性疑问的 API。
