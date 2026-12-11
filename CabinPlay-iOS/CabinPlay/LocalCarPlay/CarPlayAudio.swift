@@ -74,6 +74,11 @@ final class CarPlayAudio {
     /// 路由落本机 Speaker，本机播放的声音永远到不了车机喇叭；而车机音频桥
     /// 只收 AAC-LC。
     private var bridgeEncoder: NativeAACEncoder?
+    /// 100（通话/朗读）桥接固定输出采样率：和音乐一致，车机解码器不重建。
+    private static let voiceBridgeRate = 48_000
+    private var voiceResampler: AVAudioConverter?
+    private var voiceResamplerSourceRate: Int?
+    private var voiceBridgeFailures = 0
     private var bridgePCM: [Float] = []
     private var bridgePCMStamp: UInt64 = 0
     private var bridgeFormat: ReceiverAudioFormat?
@@ -186,6 +191,10 @@ final class CarPlayAudio {
                 // 短信朗读既没声音、也容易把整场会话拖断。
                 beginVoiceUplinkIfNeeded(reason: "100 流首包")
                 resumeDuplexIfNeeded()
+                // 朗读流通常没有麦克风（requestsMicrophone 为假），以前看门狗
+                // 只在起麦时启动，于是「短信读完」没有任何路径去放掉通话账，
+                // 音乐会一直停在 pause、后续 102 包全被丢弃。
+                startVoiceWatchdog()
             }
             if let lastTimestamp, Int32(bitPattern: packet.timestamp &- lastTimestamp) <= 0 { latePackets += 1; return }
             lastTimestamp = packet.timestamp
@@ -193,18 +202,23 @@ final class CarPlayAudio {
             // 时间戳与浏览器音频共用 browserTimestamp 锚点。101 这一路若
             // 拿到的是 Opus/PCM，就在解码之后编回 AAC-LC 再送桥。
             let stamp = browserTimestamp(packet.timestamp, arrival: arrival)
-            if let onEncodedAudio, format.isAAC {
+            // 100（通话/朗读）一律解成 PCM、重采样到 48 kHz、编回 AAC-LC
+            // 48k/2ch 再送车机；101 只有不是 48k/2ch（如 24k 朗读）时才转。
+            // 车机只有一路 AAC-LC 解码器，格式键从 48k/2ch 切到 24k/1ch
+            // 再切回来时它跟不上，表现就是「朗读没声音、读完音乐也没声音」。
+            let voiceNeedsTranscode = streamType == 100
+                || (streamType == 101 && (format.sampleRate != 48_000 || format.channels != 2))
+            if let onEncodedAudio, format.isAAC, !voiceNeedsTranscode {
                 onEncodedAudio(packet.samples, stamp, format)
-                // 100（通话/朗读）本来就是 AAC：桥收了就直接以车机为准，
-                // 不再让本机扬声器重复播一遍（通话时 iPhone 就在车里）。
-                if streamType == 100 { navigationBridged = true; voicePacketsBridged += 1 }
             }
             guard let buffer = try decoder.decode(packet.samples) else { return }
             decodedFrames += 1
             bridgedSampleTime = packet.timestamp &+ UInt32(buffer.frameLength)
-            if let onEncodedAudio, !format.isAAC, (streamType == 101 || streamType == 100) {
+            if let onEncodedAudio, voiceNeedsTranscode {
+                forwardVoice(buffer, stamp: stamp, sourceRate: format.sampleRate)
+                if streamType == 100 { voicePacketsBridged += 1 }
+            } else if let onEncodedAudio, !format.isAAC, streamType == 101 {
                 forwardNavigation(buffer, stamp: stamp)
-                if streamType == 100, bridgeEncoder != nil { voicePacketsBridged += 1 }
             }
             // 车机自己在放这条声音：解码保持编解码器状态，但不起本机引擎。
             // 102（媒体流）一律让位；101（语音/提示）只有在包真的喂进了车机
@@ -336,21 +350,65 @@ final class CarPlayAudio {
         return arrival
     }
 
-    /// 导航播报（101）只有 Opus/PCM 时的桥接：解出的 PCM 攒够 1024 帧编成
-    /// 一帧 AAC-LC（48k、立体声，与音乐用同一个格式键，车机核心不必重建
-    /// 解码器），带原时间戳喂给音频桥。101/102 的让位仲裁在桥里做。
-    private func forwardNavigation(_ buffer: AVAudioPCMBuffer, stamp: UInt64) {
-        guard let onEncodedAudio, let samples = buffer.floatChannelData?[0] else { return }
-        if bridgePCM.isEmpty { bridgePCMStamp = stamp }
+    /// 100（通话/朗读）的桥接口径：不论 iPhone 给的是 AAC 还是 Opus、
+    /// 什么采样率，统一重采样到 48 kHz 单声道、编成 AAC-LC 48k/2ch，
+    /// 和音乐用同一个格式键。车机核心因此不必在通话/朗读前后重建解码器。
+    private func forwardVoice(_ buffer: AVAudioPCMBuffer, stamp: UInt64, sourceRate: Int) {
+        guard let channel = buffer.floatChannelData?[0] else { return }
         let frames = Int(buffer.frameLength)
-        bridgePCM.reserveCapacity(bridgePCM.count + frames)
-        for index in 0..<frames { bridgePCM.append(samples[index]) }
-        let rate = format.sampleRate == 48_000 ? 48_000 : format.sampleRate
+        guard frames > 0 else { return }
+        let source = Array(UnsafeBufferPointer(start: channel, count: frames))
+        if sourceRate == Self.voiceBridgeRate {
+            appendVoicePCM(source, stamp: stamp)
+            return
+        }
+        if voiceResampler == nil || voiceResamplerSourceRate != sourceRate {
+            guard let output = AVAudioFormat(standardFormatWithSampleRate: Double(Self.voiceBridgeRate), channels: 1),
+                  let converter = AVAudioConverter(from: buffer.format, to: output) else {
+                if voiceBridgeFailures < 3 {
+                    voiceBridgeFailures += 1
+                    onLog?(CWL("通话/朗读：{1} Hz 转 48 kHz 的转换器建不起来，本段不送车机", [String(describing: sourceRate)]))
+                }
+                return
+            }
+            converter.primeMethod = .none
+            voiceResampler = converter
+            voiceResamplerSourceRate = sourceRate
+        }
+        guard let converter = voiceResampler else { return }
+        let capacity = AVAudioFrameCount(ceil(Double(frames) * Double(Self.voiceBridgeRate) / Double(sourceRate))) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return }
+        var supplied = false, error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, state in
+            if supplied { state.pointee = .noDataNow; return nil }
+            supplied = true; state.pointee = .haveData; return buffer
+        }
+        if status == .error {
+            if voiceBridgeFailures < 3 {
+                voiceBridgeFailures += 1
+                onLog?(CWL("通话/朗读：重采样失败 {1}", [String(describing: error?.localizedDescription ?? "?")]))
+            }
+            return
+        }
+        guard let out = output.floatChannelData?[0] else { return }
+        appendVoicePCM(Array(UnsafeBufferPointer(start: out, count: Int(output.frameLength))), stamp: stamp)
+    }
+
+    private func appendVoicePCM(_ samples: [Float], stamp: UInt64) {
+        guard !samples.isEmpty else { return }
+        if bridgePCM.isEmpty { bridgePCMStamp = stamp }
+        bridgePCM.append(contentsOf: samples)
+        drainBridgeFrames()
+    }
+
+    /// 攒够 1024 帧编一帧 AAC-LC 送桥。通话/朗读固定 48k/2ch，与音乐同键。
+    private func drainBridgeFrames() {
+        guard let onEncodedAudio else { return }
         if bridgeEncoder == nil {
-            bridgeEncoder = try? NativeAACEncoder(rate: rate, channels: 2)
+            bridgeEncoder = try? NativeAACEncoder(rate: Self.voiceBridgeRate, channels: 2)
             if bridgeEncoder == nil, bridgeEncodeFailures < 3 {
                 bridgeEncodeFailures += 1
-                onLog?(CWL("导航播报：AAC 编码器建不起来，仍旧本机播放"))
+                onLog?(CWL("通话/朗读：AAC 编码器建不起来，声音送不到车机"))
             }
         }
         guard let encoder = bridgeEncoder else { return }
@@ -363,22 +421,27 @@ final class CarPlayAudio {
                 if let aac = try encoder.encode(chunk) {
                     if !navigationBridged {
                         navigationBridged = true
-                        onLog?(CWL("导航播报：已编成 AAC-LC 送音频桥（{1} Hz），本机不再重复播放", [String(encoder.sampleRate)]))
+                        onLog?(CWL("通话/朗读：已按 AAC-LC {1} Hz / 2 声道送音频桥（与音乐同一格式键）", [String(encoder.sampleRate)]))
                     }
                     onEncodedAudio(aac, bridgePCMStamp, bridged)
                 }
             } catch {
                 bridgeEncodeFailures += 1
                 if bridgeEncodeFailures <= 3 {
-                    onLog?(CWL("导航播报：AAC 编码失败 {1}", [String(describing: error.localizedDescription)]))
+                    onLog?(CWL("通话/朗读：AAC 编码失败 {1}", [String(describing: error.localizedDescription)]))
                 }
-                if bridgeEncodeFailures > 60 {
-                    bridgeEncoder = nil; bridgePCM.removeAll(); return
-                }
+                if bridgeEncodeFailures > 60 { bridgeEncoder = nil; bridgePCM.removeAll(); return }
             }
             bridgePCMStamp += UInt64(encoder.framesPerPacket) * 1_000_000 / UInt64(encoder.sampleRate)
         }
         if bridgePCM.count > encoder.framesPerPacket * 8 { bridgePCM.removeAll() }
+    }
+
+    /// 导航播报（101）同样走 48 kHz / 2 声道的统一桥接口径：与音乐同键，
+    /// 播报前后车机解码器不重建。旧实现按输入采样率建编码器（24k 播报会
+    /// 把格式键切成 24k/2ch），播报结束切回 48k 时车机偶尔跟不上。
+    private func forwardNavigation(_ buffer: AVAudioPCMBuffer, stamp: UInt64) {
+        forwardVoice(buffer, stamp: stamp, sourceRate: format.sampleRate)
     }
 
     private func updateFeedback() {
@@ -590,9 +653,11 @@ final class CarPlayAudio {
         queue.async { [weak self] in
             guard let self, self.active, self.suspendedByTelephony, let player = self.player else { return }
             self.suspendedByTelephony = false
-            player.play()
-            self.buffering = false
-            self.onLog?(CWL("通话结束：本条音乐已恢复"))
+            // 别在这里直接空播：队列是空的，play() 之后马上欠载。交给
+            // 收包侧的预缓冲判断，攒够再 play。
+            self.queuedFrames = 0
+            self.buffering = true
+            self.onLog?(CWL("通话结束：本条音乐恢复，等重新攒够缓冲再起播"))
         }
     }
 
@@ -604,7 +669,14 @@ final class CarPlayAudio {
             let hadDuplex = self.duplexRegistered
             if hadDuplex { self.duplexRegistered = false }
             self.stopVoiceWatchdog()
-            self.audioCallRegistered = false
+            // audio 账必须在这里一并放掉：以前只把标记清成 false、不销账，
+            // 通话账永远挂在 audio:<id> 上，hasActiveCalls 一直为真，
+            // 之后所有 102 音乐包都被当成「通话期间」丢掉——短信朗读完
+            // 音乐再也没声就是这个。
+            if self.audioCallRegistered {
+                self.audioCallRegistered = false
+                Self.releaseCall("audio:\(self.connectionID)", reason: "双工释放")
+            }
             Self.releaseCall("mic:\(self.connectionID)", reason: "麦克风释放")
             if let microphone = self.microphone {
                 self.micReleased = true
@@ -630,6 +702,17 @@ final class CarPlayAudio {
             try? session.setActive(true)
             _ = reevaluateRouteOverride(reason: reason)
             routeLogSink?(CWL("{1}：音频会话已拨回播放，路由 {2}", [reason, AudioOutputPolicy.routeSummary]))
+        }
+    }
+
+    /// 100 流一建好（SETUP）就预先把上行接起来：等首个音频包才起麦时，
+    /// 系统通话往往已经把音频会话拿走，playAndRecord 激活必失败。提前
+    /// 抢在通话建立前把麦拿到手，是这台车上行唯一有戏的时机。
+    func prearmVoiceUplink() {
+        queue.async { [weak self] in
+            guard let self, self.streamType == 100 else { return }
+            self.beginVoiceUplinkIfNeeded(reason: "100 流 SETUP 预接上行")
+            self.startVoiceWatchdog()
         }
     }
 
@@ -717,7 +800,9 @@ final class CarPlayAudio {
     }
 
     private func checkVoiceIdle() {
-        guard duplexRegistered, microphone != nil else { stopVoiceWatchdog(); return }
+        // 只认「这条 100 流还在不在送音频」：朗读流没有麦克风，旧实现
+        // 在这里直接退出，账永远放不掉。有没有麦克风与放账无关。
+        guard streamType == 100, active else { stopVoiceWatchdog(); return }
         let idle = ProcessInfo.processInfo.systemUptime - lastVoicePacketAt
         #if os(iOS)
         let callActive = CallStateMonitor.shared.hasActiveCall
@@ -727,9 +812,14 @@ final class CarPlayAudio {
         // 4 秒足够覆盖"两句朗读之间"的间隙，又不至于让下一条短信撞上
         // 上一段还占着麦克风的窗口。真有通话在走时不抢跑。
         guard idle > 4, !callActive else { return }
-        onLog?(CWL("语音流已 {1} 秒没有数据、系统也没有通话：只释放本流的账", [String(format: "%.0f", idle)]))
-        Self.releaseCall("audio:\(connectionID)", reason: "语音流静默")
-        releaseDuplex()
+        onLog?(CWL("语音流已 {1} 秒没有数据、系统也没有通话：释放本流的账与麦克风", [String(format: "%.0f", idle)]))
+        if duplexRegistered {
+            releaseDuplex()
+        } else if audioCallRegistered {
+            audioCallRegistered = false
+            Self.releaseCall("audio:\(connectionID)", reason: "语音流静默")
+        }
+        stopVoiceWatchdog()
     }
 
     /// 中断（来电、系统抢占）结束后重新激活会话并把播放器接回去；
@@ -934,6 +1024,7 @@ private final class NativeMicrophone {
     private var starting = false
     private var pending = Data()
     private var failures = 0
+    private var sendFailures = 0
     private var startAttempts = 0
     private var retryWork: DispatchWorkItem?
     var onLog: ((String) -> Void)?
@@ -1010,7 +1101,15 @@ private final class NativeMicrophone {
                 onLog?(CWL("麦克风音频会话激活失败：{1}（路由候选 {2}）",
                             [String(describing: error.localizedDescription),
                              (session.availableInputs ?? []).map { $0.portType.rawValue }.joined(separator: ",")]))
-                onSessionActivationFailure?()
+                // 通话中（系统通话在走）激活失败是死路：继续重试会把音频
+                // 会话反复打断，27 秒后 CarLink 心跳就断。这里立刻放弃上行、
+                // 保住通话与投屏。不是通话（短信/Siri 朗读）时大概率是音乐
+                // 或别的 App 正占着会话，退避重试几次通常能接上。
+                if CallStateMonitor.shared.hasActiveCall {
+                    onSessionActivationFailure?()
+                    return
+                }
+                scheduleRetry()
                 return
             }
             #endif
@@ -1124,7 +1223,12 @@ private final class NativeMicrophone {
                 } else { payload = pcm }
                 let wire = try packetizer.seal(payload, frames: UInt32(frames))
                 connection.send(content: wire, completion: .contentProcessed { [weak self] error in
-                    if error != nil { self?.stop() }
+                    // UDP 发失败不能把麦克风对象打死（以前 stop() 会把 active
+                    // 置 false，同一通电话后面所有 100 流重试全被跳过）。
+                    if let error, let self, self.sendFailures < 3 {
+                        self.sendFailures += 1
+                        self.onLog?(CWL("麦克风上行发送失败：{1}", [String(describing: error.localizedDescription)]))
+                    }
                 })
             }
         } catch {

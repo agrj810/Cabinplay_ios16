@@ -91,6 +91,11 @@ final class CarPlayMediaSession {
                         output.onBrowserAudio = { buffer, stamp in onBrowserAudio(streamType, buffer, stamp) }
                     }
                     audio[type.intValue] = output
+                    // 通话/朗读的 100 流：SETUP 阶段就预接麦克风上行，别等
+                    // 首个音频包——那时系统通话已经把音频会话拿走了。
+                    if type.intValue == 100, requestsMicrophone {
+                        output.prearmVoiceUplink()
+                    }
                     replies.append(["type": type, "dataPort": output.dataPort, "controlPort": output.controlPort,
                                     "streamConnectionID": connectionID])
                     onLog?(CWL("音频流 {1} 已就绪：{2} {3} Hz / {4} 声道", [String(describing: type), String(describing: format.name), String(describing: format.sampleRate), String(describing: format.channels)]))
